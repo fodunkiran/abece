@@ -587,6 +587,14 @@ const fn stays_whole(ch: char) -> bool {
     )
 }
 
+/// Whether `ch` is a spacing accent, such as `´` or `¸`: a character that is
+/// not whitespace but decomposes to a space and a mark.
+pub(crate) fn is_spacing_accent(ch: char) -> bool {
+    let mut spacing = false;
+    decompose_compatible(ch, |part| spacing |= part.is_whitespace());
+    spacing && !ch.is_whitespace()
+}
+
 /// Whether `mark` is one of the two kana sound marks, U+3099 and U+309A.
 const fn is_kana_sound_mark(mark: char) -> bool {
     matches!(mark, '\u{3099}' | '\u{309A}')

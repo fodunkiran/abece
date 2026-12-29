@@ -15,8 +15,8 @@
 
 use std::fmt::Debug;
 
-use abece::date::{Date, DateStyle, Month, Weekday};
-use abece::suffix::{Harmony, Suffix};
+use abece::date::{Date, DateStyle, Month, RangeStyle, Weekday};
+use abece::suffix::{Harmony, Suffix, SuffixOptions};
 use abece::{Accents, CaseRule, FoldOptions, WordOptions};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -60,6 +60,10 @@ fn dates_months_weekdays_and_styles() {
         ],
         r#"["Numeric","Long","LongWithWeekday","LongCommaWeekday","DayMonth","ShortDayMonth","MonthYear"]"#,
     );
+    assert_format(
+        &[RangeStyle::Compact, RangeStyle::RepeatMonth],
+        r#"["Compact","RepeatMonth"]"#,
+    );
 }
 
 #[test]
@@ -94,6 +98,23 @@ fn fold_word_and_sort_options() {
 }
 
 #[test]
+fn a_missing_switch_reads_as_the_default() {
+    // Settings stored before a switch existed read back with the default's.
+    let read = |json| serde_json::from_str::<FoldOptions>(json).unwrap();
+    assert_eq!(read("{}"), FoldOptions::SEARCH);
+    assert_eq!(
+        read(r#"{"accents":"FoldAll"}"#),
+        FoldOptions::SEARCH.fold_accents(Accents::FoldAll)
+    );
+    let read = |json| serde_json::from_str::<WordOptions>(json).unwrap();
+    assert_eq!(read("{}"), WordOptions::new());
+    assert_eq!(
+        read(r#"{"join_initials":false}"#),
+        WordOptions::new().join_initials(false)
+    );
+}
+
+#[test]
 fn suffixes_and_harmony() {
     assert_format(
         &[
@@ -110,11 +131,31 @@ fn suffixes_and_harmony() {
     );
     assert_format(
         &Harmony::of("Sinop"),
-        r#"{"back":true,"rounded":true,"ends_with_vowel":false,"ends_voiceless":true}"#,
+        r#"{"back":true,"rounded":true,"ends_with_vowel":false,"ends_voiceless":true,"possessive":false}"#,
     );
     assert_format(
-        &Harmony::of("Ayşe"),
-        r#"{"back":false,"rounded":false,"ends_with_vowel":true,"ends_voiceless":false}"#,
+        &Harmony::of_word("Ankara Barosu"),
+        r#"{"back":true,"rounded":true,"ends_with_vowel":true,"ends_voiceless":false,"possessive":true}"#,
+    );
+    // 0.1 wrote no `possessive`.
+    assert_eq!(
+        serde_json::from_str::<Harmony>(
+            r#"{"back":false,"rounded":false,"ends_with_vowel":true,"ends_voiceless":false}"#
+        )
+        .unwrap(),
+        Harmony::of("Ayşe")
+    );
+    assert_format(
+        &SuffixOptions::new(),
+        r#"{"read_k_as_ka":false,"possessive":null}"#,
+    );
+    assert_format(
+        &SuffixOptions::new().read_k_as_ka(true).possessive(false),
+        r#"{"read_k_as_ka":true,"possessive":false}"#,
+    );
+    assert_eq!(
+        serde_json::from_str::<SuffixOptions>("{}").unwrap(),
+        SuffixOptions::new()
     );
 }
 

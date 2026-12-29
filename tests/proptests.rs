@@ -15,8 +15,11 @@
 use std::cmp::Ordering;
 
 use abece::date::{Date, Month, Weekday};
+use abece::letters::is_vowel;
 use abece::number::{ordinal, to_words, to_words_signed};
-use abece::suffix::{Harmony, Suffix, attach, attach_spoken, suffix_for};
+use abece::suffix::{
+    Harmony, Suffix, SuffixOptions, attach, attach_spoken, attach_with, suffix_for,
+};
 use abece::{
     Accents, CaseRule, FoldOptions, accent_fold, ascii_fold, cmp_ignore_case, compare, compare_in,
     eq_ignore_case, fold_with_map, is_nfc, join_initials, lowercase, lowercase_with_map, nfc,
@@ -240,6 +243,16 @@ proptest! {
             prop_assert!(attached.starts_with(&s));
             prop_assert!(attached.ends_with(suffix_for(&s, suffix)));
             let _ = attach_spoken(&s, &s, suffix);
+            // Only the name of `k` is a matter of choice.
+            let ka = attach_with(&s, suffix, &SuffixOptions::new().read_k_as_ka(true));
+            prop_assert!(ka == attached || s.contains(['k', 'K', '\u{212a}']), "{}", ka);
+            // To say what the form of the name shows changes nothing, and to
+            // say otherwise only the `n` after a vowel.
+            let told = |possessive| SuffixOptions::new().possessive(possessive);
+            let shown = Harmony::of_word(&s).is_possessive();
+            prop_assert_eq!(&attach_with(&s, suffix, &told(shown)), &attached);
+            let other = Harmony::of_word_with(&s, &told(!shown));
+            prop_assert!(other.suffix(suffix) == suffix_for(&s, suffix) || other.ends_with_vowel());
         }
         let _ = (Harmony::of(&s), Harmony::of_word(&s));
         prop_assert_eq!(CaseRule::for_language(Some(&s)) == CaseRule::Turkish, s.split(['-', '_', '.', '@']).next().map(str::trim).is_none_or(|p| p.is_empty() || ["tr", "az", "tur", "aze"].iter().any(|code| p.eq_ignore_ascii_case(code))));
@@ -267,6 +280,34 @@ proptest! {
         prop_assert_eq!(locative.starts_with('t'), h.ends_voiceless());
         prop_assert_eq!(h.suffix(Suffix::LocativeRelative), format!("{locative}ki"));
         prop_assert_eq!(h.suffix(Suffix::Ablative), format!("{locative}n"));
+    }
+
+    #[test]
+    fn a_name_is_read_by_its_last_word_in_either_case(
+        first in "[A-ZÇİÖŞÜ][a-zçğıöşü]{2,8}",
+        name in "[ABCÇDEFGHİJKLMNOÖPRSŞTUÜYZ][a-zçğıöşü]{3,9}",
+    ) {
+        let words = format!("{first} {name}");
+        let alone = Harmony::of_word(&name);
+        if name.contains(is_vowel) {
+            prop_assert_eq!(Harmony::of_word(&words), alone, "{}", words);
+        }
+        // In capitals, six letters and more are read as a word too, unless
+        // they start or end as none does.
+        let letters: Vec<char> = lowercase(&name).chars().collect();
+        let holds_a_vowel = |part: &[char]| part.iter().any(|&c| is_vowel(c));
+        if letters.len() > 5
+            && holds_a_vowel(&letters[..3])
+            && holds_a_vowel(&letters[letters.len() - 4..])
+            && letters[0] != letters[1]
+        {
+            prop_assert_eq!(Harmony::of_word(&uppercase(&words)), alone, "{}", words);
+        }
+        // After a possessive the suffixes start with an `n`, and nowhere else.
+        let dative = alone.suffix(Suffix::Dative);
+        prop_assert_eq!(dative.starts_with('n'), alone.is_possessive());
+        prop_assert!(!alone.is_possessive() || alone.ends_with_vowel());
+        prop_assert_eq!(alone.possessive(false), Harmony::of(&name));
     }
 
     #[test]

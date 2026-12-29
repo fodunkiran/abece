@@ -40,9 +40,17 @@
 //! # Stability
 //!
 //! The output of [`search_fold`] (with any [`FoldOptions`]) and of
-//! [`sort_key`] is stable within a major version: a key or an index built
-//! with one `0.x` release reads correctly with every later `0.x` release.
-//! A change to either is a breaking change and is released as one.
+//! [`sort_key`] is made to be stored, so it changes only in a breaking
+//! release (0.1 to 0.2; after 1.0, 1 to 2), whose change log says what moved
+//! and what did not. A key or an index built with one release reads
+//! correctly with every later release until a change log says otherwise.
+//!
+//! Both outputs also rest on Unicode's data: the case mappings in `core`
+//! and the decompositions in `unicode-normalization`. A character that a
+//! later Unicode version adds, or gives a new case partner, can fold or sort
+//! differently once the compiler or `unicode-normalization` moves to that
+//! version. Unicode never changes the decomposition of a character it
+//! already has, and the letters of Turkish do not move.
 //!
 //! # `no_std`
 //!
@@ -60,6 +68,7 @@ pub mod letters;
 mod nfc;
 pub mod number;
 mod offset_map;
+mod possessive;
 mod sort;
 pub mod suffix;
 mod token;

@@ -4,6 +4,9 @@ use alloc::string::String;
 
 use crate::suffix::Harmony;
 
+/// The word for zero, which stands alone.
+const ZERO: &str = "sıfır";
+
 /// The ones, `1` to `9`.
 const ONES: [&str; 10] = [
     "", "bir", "iki", "üç", "dört", "beş", "altı", "yedi", "sekiz", "dokuz",
@@ -44,7 +47,7 @@ const SCALES: [&str; 7] = [
 #[must_use]
 pub fn to_words(n: u64) -> String {
     if n == 0 {
-        return String::from("sıfır");
+        return String::from(ZERO);
     }
     // The groups of three digits, lowest first, one per scale word.
     let mut groups = [0_u64; SCALES.len()];
@@ -131,6 +134,48 @@ fn word(table: &[&'static str; 10], digit: u64) -> Option<&'static str> {
         .filter(|word| !word.is_empty())
 }
 
+/// The last word of the number with the digits `lowest_first`: "altı" for
+/// 2026, "bin" for 21000. That is the last word of [`to_words`], for a number
+/// of any length: past "kentilyon" the names of the scales go on in "-lyon",
+/// so that one stands for them here.
+pub(crate) fn last_word_of(lowest_first: impl Iterator<Item = u32>) -> &'static str {
+    let Some((zeros, digit)) = lowest_first.enumerate().find(|&(_, digit)| digit != 0) else {
+        return ZERO;
+    };
+    let digit = u64::from(digit);
+    match zeros {
+        0 => word(&ONES, digit).unwrap_or(ZERO),
+        1 => word(&TENS, digit).unwrap_or(ZERO),
+        2 => "yüz",
+        _ => SCALES.get(zeros / 3).copied().unwrap_or("kentilyon"),
+    }
+}
+
+/// The last word of the number that `numeral` writes in the Roman digits
+/// `I`, `V` and `X`: "dört" for "XIV", "yirmi" for "XX". `None` for what is
+/// no such numeral, and for a single letter, which may be just that.
+pub(crate) fn last_word_of_roman(numeral: &str) -> Option<&'static str> {
+    let ones = numeral.trim_start_matches('X');
+    let tens = numeral.len().saturating_sub(ones.len());
+    if numeral.len() < 2 || tens > 3 {
+        return None;
+    }
+    let digit = match ones {
+        "" => return TENS.get(tens).copied(),
+        "I" => 1,
+        "II" => 2,
+        "III" => 3,
+        "IV" => 4,
+        "V" => 5,
+        "VI" => 6,
+        "VII" => 7,
+        "VIII" => 8,
+        "IX" => 9,
+        _ => return None,
+    };
+    word(&ONES, digit)
+}
+
 /// `n` as an ordinal in words: "birinci", "ikinci", "dördüncü", "yirminci".
 ///
 /// The suffix follows vowel harmony and the final sound of the last word,
@@ -170,6 +215,7 @@ pub fn ordinal(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
 
     #[test]
     fn every_scale_and_the_dropped_bir() {
@@ -195,6 +241,43 @@ mod tests {
         assert_eq!(to_words(1_000_000_000_000_000_000), "bir kentilyon");
         assert_eq!(to_words_signed(0), "sıfır");
         assert_eq!(to_words_signed(i64::MAX), to_words(i64::MAX.unsigned_abs()));
+    }
+
+    #[test]
+    fn the_last_word_is_that_of_the_whole_number() {
+        let last = |number: &str| last_word_of(number.chars().rev().filter_map(|c| c.to_digit(10)));
+        let powers = (0..20).map(|power| 10_u64.pow(power));
+        let numbers = (0..1_100).chain(powers.flat_map(|n| [n, 2 * (n / 2), 7 * (n / 10), n / 3]));
+        for n in numbers.chain([u64::MAX, 1_250_000, 21_000, 300_000_000_000]) {
+            let words = to_words(n);
+            assert_eq!(Some(last(&n.to_string())), words.rsplit(' ').next(), "{n}");
+        }
+        // Zeros in front, and more digits than `u64` holds.
+        assert_eq!(last("007"), "yedi");
+        assert_eq!(last("000"), "sıfır");
+        assert_eq!(last(""), "sıfır");
+        assert_eq!(last("100000000000000000000005"), "beş");
+        assert_eq!(last("1000000000000000000000000"), "kentilyon");
+    }
+
+    #[test]
+    fn roman_numerals_end_as_their_numbers_do() {
+        for (numeral, last) in [
+            ("II", "iki"),
+            ("IV", "dört"),
+            ("IX", "dokuz"),
+            ("XIV", "dört"),
+            ("XIX", "dokuz"),
+            ("XX", "yirmi"),
+            ("XXXVIII", "sekiz"),
+        ] {
+            assert_eq!(last_word_of_roman(numeral), Some(last), "{numeral}");
+        }
+        for other in [
+            "", "I", "V", "X", "IIII", "VV", "IIX", "XXXX", "XL", "ii", "TBMM", "Ş",
+        ] {
+            assert_eq!(last_word_of_roman(other), None, "{other}");
+        }
     }
 
     #[test]
