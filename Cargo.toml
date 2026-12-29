@@ -1,6 +1,6 @@
 [package]
 name = "abece"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Turkish text handling: dotted and dotless i case mapping, search and accent folding, a Turkish-alphabet sort key, suffixes, numbers and dates in words"
