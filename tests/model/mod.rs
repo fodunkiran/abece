@@ -76,25 +76,36 @@ pub mod fold {
         out
     }
 
-    /// The slice of `original` behind folded bytes `start..end`, clamped.
+    /// The slice of `original` behind folded bytes `start..end`, clamped: from
+    /// the first character that produced one of them up to the character that
+    /// produced what follows the last of them.
     pub fn original_slice<'a>(
         original: &'a str,
         map: &[usize],
         start: usize,
         end: usize,
     ) -> &'a str {
-        let s = map.get(start).copied().unwrap_or(original.len());
-        let e = map.get(end).copied().unwrap_or(original.len()).max(s);
-        original.get(s..e).unwrap_or("")
+        if start >= end {
+            return "";
+        }
+        let at = |folded: usize| map.get(folded).copied().unwrap_or(original.len());
+        let (first, last) = (at(start), at(end - 1));
+        let after = map.iter().copied().find(|&next| next > last);
+        original
+            .get(first..after.unwrap_or(original.len()))
+            .unwrap_or("")
     }
 
-    /// The Turkish upper case, character by character, without NFC.
+    /// The Turkish upper case, character by character, without NFC; the
+    /// ligatures that hold an `i` keep its dot.
     pub fn uppercase(s: &str) -> String {
         let mut out = String::new();
         for ch in s.chars() {
             match ch {
                 'i' => out.push('İ'),
                 'ı' => out.push('I'),
+                'ﬁ' => out.push_str("Fİ"),
+                'ﬃ' => out.push_str("FFİ"),
                 _ => out.extend(ch.to_uppercase()),
             }
         }
@@ -184,7 +195,7 @@ pub mod sort_key {
     const ORDER: &str = " 0123456789abcçdefgğhıijklmnoöpqrsştuüvwxyz";
     const FIRST_KEY_CHAR: u32 = 0x2F;
     const OWN_LETTERS: [char; 6] = ['ç', 'ğ', 'ı', 'ö', 'ş', 'ü'];
-    const FOLDED_LETTERS: [(char, &str); 8] = [
+    const FOLDED_LETTERS: [(char, &str); 9] = [
         ('ß', "ss"),
         ('æ', "ae"),
         ('œ', "oe"),
@@ -193,6 +204,7 @@ pub mod sort_key {
         ('ð', "d"),
         ('ł', "l"),
         ('þ', "th"),
+        ('ə', "e"),
     ];
 
     /// The key under the Turkish case rule.
@@ -245,12 +257,59 @@ pub mod sort_key {
             emit(lower);
             return;
         }
-        if let Some((_, replacement)) = FOLDED_LETTERS.iter().find(|(letter, _)| *letter == lower) {
-            replacement.chars().for_each(emit);
+        let letters: Vec<char> = lower
+            .nfkd()
+            .filter(|part| !is_combining_mark(*part))
+            .collect();
+        // A character that is not whitespace but decomposes to a space (a
+        // spacing accent such as ´) keeps its own form.
+        if !lower.is_whitespace() && letters.iter().any(|part| part.is_whitespace()) {
+            emit(lower);
             return;
         }
-        for part in lower.nfkd().filter(|part| !is_combining_mark(*part)) {
-            part.to_lowercase().for_each(&mut *emit);
+        // So does a letter that decomposes to marks alone (ﾞ); a mark goes.
+        if letters.is_empty() {
+            if !is_combining_mark(lower) {
+                emit(lower);
+            }
+            return;
         }
+        // Otherwise the letters the character stands for, one by one: whole
+        // where the mark makes another letter, without their marks elsewhere.
+        let whole = std::iter::once(lower);
+        let stood_for: Vec<char> = if stays_whole(lower) {
+            whole.collect()
+        } else {
+            whole.nfkc().collect()
+        };
+        for letter in stood_for {
+            if stays_whole(letter) {
+                letter.to_lowercase().for_each(&mut *emit);
+                continue;
+            }
+            for base in letter.nfd().filter(|part| !is_combining_mark(*part)) {
+                for base in base.to_lowercase() {
+                    match FOLDED_LETTERS.iter().find(|(from, _)| *from == base) {
+                        Some((_, to)) => to.chars().for_each(&mut *emit),
+                        None => emit(base),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The letters of other scripts that a mark makes another letter: й, kana
+    /// (but the two compatibility digraphs ゟ and ヿ), and Hangul.
+    fn stays_whole(c: char) -> bool {
+        matches!(c, 'й' | 'Й')
+            || matches!(
+                u32::from(c),
+                0x3041..=0x3096
+                    | 0x309D..=0x309E
+                    | 0x30A1..=0x30FA
+                    | 0x30FC..=0x30FE
+                    | 0x3131..=0x318E
+                    | 0xAC00..=0xD7A3
+            )
     }
 }

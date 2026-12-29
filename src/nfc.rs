@@ -16,7 +16,34 @@ const FIRST_MARK_LEAD_BYTE: u8 = 0xCC;
 /// Whether every character of `text` is below U+0300, so that the text is
 /// NFC without the quick check's table lookups.
 pub(crate) fn is_only_below_marks(text: &str) -> bool {
-    text.bytes().all(|byte| byte < FIRST_MARK_LEAD_BYTE)
+    // The highest byte of a piece takes no branch, so that the compiler looks
+    // at many bytes at once.
+    let highest = |piece: &[u8]| piece.iter().fold(0, |highest, &byte| highest.max(byte));
+    text.as_bytes()
+        .chunks(64)
+        .all(|piece| highest(piece) < FIRST_MARK_LEAD_BYTE)
+}
+
+/// The prefix `a` and `b` share, up to the end of a character, and what is
+/// left of each.
+pub(crate) fn split_common_prefix<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str, &'a str) {
+    // Sixteen bytes at a time, which compare in one step, then one by one.
+    const STEP: usize = 16;
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let equal = x
+        .chunks_exact(STEP)
+        .zip(y.chunks_exact(STEP))
+        .take_while(|(x, y)| x == y)
+        .count()
+        .saturating_mul(STEP);
+    let rest = |bytes: &'a [u8]| bytes.get(equal..).unwrap_or(&[]).iter();
+    let more = rest(x).zip(rest(y)).take_while(|(x, y)| x == y).count();
+    let mut cut = equal.saturating_add(more);
+    while !a.is_char_boundary(cut) {
+        cut = cut.saturating_sub(1);
+    }
+    let (prefix, a) = a.split_at_checked(cut).unwrap_or(("", a));
+    (prefix, a, b.get(cut..).unwrap_or(""))
 }
 
 /// The characters of `text` in NFC: the text's own characters when the
@@ -110,6 +137,7 @@ pub fn is_nfc(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
     use alloc::string::{String, ToString};
 
     #[test]
@@ -136,6 +164,48 @@ mod tests {
                 let mut upper = c.to_uppercase();
                 assert!(upper.next() == Some(c) && upper.next().is_none(), "{c:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_common_prefix_ends_between_two_characters() {
+        for (a, b, prefix) in [
+            ("", "", ""),
+            ("a", "", ""),
+            ("abc", "abd", "ab"),
+            ("ab", "abc", "ab"),
+            // `ç` and `ğ` share no byte, `ş` and `ı` their first alone.
+            ("aç", "ağ", "a"),
+            ("şş", "şı", "ş"),
+            // Around the sixteen bytes that are compared in one step.
+            ("0123456789abcdef", "0123456789abcdef", "0123456789abcdef"),
+            ("0123456789abcdefg", "0123456789abcdefh", "0123456789abcdef"),
+            ("0123456789abcdeş", "0123456789abcdeı", "0123456789abcde"),
+            ("0123456789abcdxf", "0123456789abcdef", "0123456789abcd"),
+        ] {
+            let expected = (
+                prefix,
+                a.split_at(prefix.len()).1,
+                b.split_at(prefix.len()).1,
+            );
+            assert_eq!(split_common_prefix(a, b), expected, "{a:?} {b:?}");
+        }
+        let long = "Çalıkuşu ".repeat(40);
+        for (cut, _) in long.char_indices() {
+            let (start, end) = long.split_at(cut);
+            let other = format!("{start}¿{end}");
+            assert_eq!(split_common_prefix(&long, &other).0, start);
+        }
+    }
+
+    #[test]
+    fn a_mark_is_found_wherever_it_stands() {
+        for at in 0..200 {
+            let mut text = "ş".repeat(at);
+            text.push('\u{300}');
+            assert!(!is_only_below_marks(&text), "{at}");
+            text.pop();
+            assert!(is_only_below_marks(&text), "{at}");
         }
     }
 

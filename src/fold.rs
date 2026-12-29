@@ -6,8 +6,9 @@ use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 use unicode_normalization::UnicodeNormalization;
-use unicode_normalization::char::is_combining_mark;
+use unicode_normalization::char::{decompose_canonical, decompose_compatible, is_combining_mark};
 
+use crate::letters::turkish_lower;
 use crate::nfc::nfc;
 use crate::offset_map::OffsetMap;
 
@@ -15,51 +16,61 @@ use crate::offset_map::OffsetMap;
 /// an `i` that was an `İ`.
 pub(crate) const COMBINING_DOT_ABOVE: char = '\u{307}';
 
-/// The six letters Turkish has of its own, in lower case. They are letters,
-/// not accented forms of `c g i o s u`, so an accent fold leaves them alone
-/// unless asked to fold everything.
-pub(crate) const OWN_LETTERS: [char; 6] = ['ç', 'ğ', 'ı', 'ö', 'ş', 'ü'];
-
-/// Lower-case letters that fold to more than one letter, or to a base letter
-/// their decomposition does not give them. Everything else with an accent
-/// folds through its compatibility decomposition (`é` to `e`, `ñ` to `n`).
-const FOLDED_LETTERS: [(char, &str); 8] = [
-    ('ß', "ss"),
-    ('æ', "ae"),
-    ('œ', "oe"),
-    ('ø', "o"),
-    ('đ', "d"),
-    ('ð', "d"),
-    ('ł', "l"),
-    ('þ', "th"),
-];
-
-/// The upper-case forms of [`FOLDED_LETTERS`], for the case-preserving folds.
-const FOLDED_LETTERS_UPPER: [(char, &str); 8] = [
-    ('ẞ', "SS"),
-    ('Æ', "AE"),
-    ('Œ', "OE"),
-    ('Ø', "O"),
-    ('Đ', "D"),
-    ('Ð', "D"),
-    ('Ł', "L"),
-    ('Þ', "TH"),
-];
+/// What a letter folds to when it folds to more than one letter, or to a base
+/// letter its decomposition does not give it: the letters of the European
+/// alphabets, and the `ə` of Azerbaijani, which Turkish writes `e` ("Məmmədov",
+/// "Memmedov"). Both cases, for the folds that keep the case. Everything else
+/// with an accent folds through its decomposition; see [`fold_foreign`].
+const fn folded_letter(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        'ß' => "ss",
+        'æ' => "ae",
+        'œ' => "oe",
+        'ø' => "o",
+        'đ' | 'ð' => "d",
+        'ł' => "l",
+        'þ' => "th",
+        'ə' => "e",
+        'ẞ' => "SS",
+        'Æ' => "AE",
+        'Œ' => "OE",
+        'Ø' => "O",
+        'Đ' | 'Ð' => "D",
+        'Ł' => "L",
+        'Þ' => "TH",
+        'Ə' => "E",
+        _ => return None,
+    })
+}
 
 /// What an accent fold does with accented letters.
+///
+/// More choices may come in a minor release, so a `match` on this type
+/// needs a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Accents {
     /// Nothing: `é` stays `é`, `â` stays `â`.
     #[default]
     Keep,
     /// Letters that are not Turkish letters of their own fold to their base
-    /// letter: `â` to `a`, `é` to `e`, `ñ` to `n`, `ß` to `ss`, `ﬁ` to `fi`.
-    /// The six letters Turkish has of its own, `ç ğ ı ö ş ü`, stay.
+    /// letter: `â` to `a`, `é` to `e`, `ñ` to `n`, `ß` to `ss`, `ə` to `e`,
+    /// `ﬁ` to `fi`. The six letters Turkish has of its own, `ç ğ ı ö ş ü`,
+    /// stay.
+    ///
+    /// The letters of other scripts lose their accents too: `ё` folds to
+    /// `е`, `ά` to `α`, `أ` to `ا`, which is how a name written with them
+    /// meets the same name written without. Where the mark makes another
+    /// letter rather than an accented one, it stays: `й`, the voiced kana
+    /// (`ガ`), and Hangul. A spacing accent such as `´` is punctuation and
+    /// stays too.
     FoldForeign,
     /// Everything folds, the six Turkish letters too: `ç` to `c`, `ğ` to
-    /// `g`, `ı` to `i`, `ö` to `o`, `ş` to `s`, `ü` to `u`. Text in the
-    /// Turkish and Latin alphabets comes out ASCII.
+    /// `g`, `ı` to `i`, `ö` to `o`, `ş` to `s`, `ü` to `u`. Turkish text
+    /// comes out ASCII, and so does text in most Latin alphabets; a letter
+    /// that has neither an accent nor an ASCII spelling here, such as `ŋ`,
+    /// stays.
     FoldAll,
 }
 
@@ -95,8 +106,13 @@ pub enum Accents {
 /// let options = FoldOptions::SEARCH.fold_accents(Accents::FoldForeign);
 /// assert_eq!(search_fold_with("Kâğıt Café", &options), "kağit cafe");
 /// ```
+///
+/// With the `serde` feature, a switch missing from what is read takes its
+/// value from [`SEARCH`](Self::SEARCH), the default, so that settings stored
+/// before a switch existed still read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct FoldOptions {
     merge_dotless_i: bool,
     accents: Accents,
@@ -127,16 +143,18 @@ impl FoldOptions {
         strip_marks: false,
     };
 
-    /// The ASCII fold: everything switched on. Text in the Turkish and
-    /// Latin alphabets comes out as lower-case ASCII letters, which is the
-    /// fold for matching names that may have been typed without a Turkish
-    /// keyboard or pasted from a PDF with decomposed letters.
+    /// The ASCII fold: everything switched on. Turkish text, and text in
+    /// most Latin alphabets ([`Accents::FoldAll`]), comes out as lower-case
+    /// ASCII letters, which is the fold for matching names that may have
+    /// been typed without a Turkish keyboard or pasted from a PDF with
+    /// decomposed letters.
     ///
     /// ```
     /// use abece::{FoldOptions, search_fold_with};
     ///
     /// assert_eq!(search_fold_with("Çağrı Öztürk-Şahin", &FoldOptions::ASCII), "cagri ozturk-sahin");
     /// assert_eq!(search_fold_with("S\u{327}AHI\u{307}N", &FoldOptions::ASCII), "sahin");
+    /// assert_eq!(search_fold_with("Məmmədov", &FoldOptions::ASCII), "memmedov");
     /// ```
     pub const ASCII: Self = Self {
         merge_dotless_i: true,
@@ -345,7 +363,9 @@ pub fn fold_with_map(text: &str, options: &FoldOptions) -> (String, OffsetMap) {
 
 /// Accented letters folded to their base letters, case kept, the six Turkish
 /// letters kept: `â` to `a`, `é` to `e`, `ß` to `ss`, `ﬁ` to `fi`, while `ç
-/// ğ ı ö ş ü` and `İ` stay. Combining marks left after NFC are dropped.
+/// ğ ı ö ş ü` and `İ` stay. The letters of other scripts lose their accents
+/// too, all but the few [`Accents::FoldForeign`] names; a spacing accent
+/// such as `´` stays. Combining marks left after NFC are dropped.
 ///
 /// ```
 /// use abece::accent_fold;
@@ -354,23 +374,25 @@ pub fn fold_with_map(text: &str, options: &FoldOptions) -> (String, OffsetMap) {
 /// assert_eq!(accent_fold("Dîvân-ı Lügati't-Türk"), "Divan-ı Lügati't-Türk");
 /// assert_eq!(accent_fold("Straße İÇİN"), "Strasse İÇİN");
 /// assert_eq!(accent_fold("naïve café"), "naive cafe");
+/// assert_eq!(accent_fold("Ankara´da Ελλάδα"), "Ankara´da Ελλαδα");
 /// ```
 #[must_use]
 pub fn accent_fold(text: &str) -> Cow<'_, str> {
     accent_fold_cow(text, false)
 }
 
-/// Every letter of the Turkish and Latin alphabets folded to ASCII, case
-/// kept: `ç` to `c`, `ğ` to `g`, `ı` to `i`, `İ` to `I`, `ö` to `o`, `ş` to
-/// `s`, `ü` to `u`, and what [`accent_fold`] folds. Letters of other scripts
-/// are left as they are.
+/// The six letters Turkish has of its own folded to ASCII, case kept: `ç` to
+/// `c`, `ğ` to `g`, `ı` to `i`, `İ` to `I`, `ö` to `o`, `ş` to `s`, `ü` to
+/// `u`, and with them everything [`accent_fold`] folds. Turkish text comes
+/// out ASCII; what else does is described on [`Accents::FoldAll`].
 ///
 /// ```
 /// use abece::ascii_fold;
 ///
 /// assert_eq!(ascii_fold("Çağrı ÖZTÜRK"), "Cagri OZTURK");
 /// assert_eq!(ascii_fold("İSTANBUL ışık"), "ISTANBUL isik");
-/// assert_eq!(ascii_fold("Ωmega"), "Ωmega");
+/// assert_eq!(ascii_fold("Əliyev Ødegård"), "Eliyev Odegard");
+/// assert_eq!(ascii_fold("Ωmega ёлка"), "Ωmega елка");
 /// ```
 #[must_use]
 pub fn ascii_fold(text: &str) -> Cow<'_, str> {
@@ -401,11 +423,11 @@ impl State {
 /// Steps 3 to 5 of the pipeline for one admitted character. Pure: it may be
 /// run again for the same character.
 pub(crate) fn fold_char(ch: char, options: &FoldOptions, emit: &mut impl FnMut(char)) {
-    match ch {
-        'I' => fold_lower('ı', options, emit),
-        'İ' => fold_lower('i', options, emit),
-        _ if ch.is_ascii() => fold_lower(ch.to_ascii_lowercase(), options, emit),
-        _ => {
+    match turkish_lower(ch) {
+        // No later step changes a lower-case ASCII letter.
+        Some(lower) if lower.is_ascii() => emit(lower),
+        Some(lower) => fold_lower(lower, options, emit),
+        None => {
             for lower in ch.to_lowercase() {
                 fold_lower(lower, options, emit);
             }
@@ -415,36 +437,159 @@ pub(crate) fn fold_char(ch: char, options: &FoldOptions, emit: &mut impl FnMut(c
 
 /// Steps 4 and 5 for one lower-case character.
 fn fold_lower(lower: char, options: &FoldOptions, emit: &mut impl FnMut(char)) {
-    let lower = if options.merge_dotless_i && lower == 'ı' {
-        'i'
+    if options.accents == Accents::Keep {
+        emit(merge_dotless_i(lower, options));
     } else {
-        lower
-    };
-    match options.accents {
-        Accents::Keep => emit(lower),
-        Accents::FoldForeign => fold_foreign_lower(lower, emit),
-        Accents::FoldAll => fold_foreign_lower(own_letter_to_ascii(lower), emit),
+        fold_lower_accents(lower, options, emit);
     }
 }
 
+/// Step 4 for one character.
+fn merge_dotless_i(lower: char, options: &FoldOptions) -> char {
+    if options.merge_dotless_i && lower == 'ı' {
+        'i'
+    } else {
+        lower
+    }
+}
+
+/// Steps 4 and 5 with accents folded. The other steps read what the accent
+/// fold gives rather than `lower` itself, for the one character that folds to
+/// an `ı`, the mathematical `𝚤`. Out of line, so that the folds that keep the
+/// accents, [`lowercase`](crate::lowercase) among them, stay small and fast.
+#[inline(never)]
+fn fold_lower_accents(lower: char, options: &FoldOptions, emit: &mut impl FnMut(char)) {
+    fold_foreign_lower(lower, &mut |c| {
+        emit(if options.accents == Accents::FoldAll {
+            own_letter_to_ascii(c)
+        } else {
+            merge_dotless_i(c, options)
+        });
+    });
+}
+
 /// Hands `emit` what one lower-case letter folds to when the six Turkish
-/// letters are kept: itself for them and for ASCII, a table entry for the
-/// letters whose decomposition does not give their base, and otherwise the
-/// compatibility decomposition without its marks. A part of a decomposition
-/// can be a capital even though `lower` is lower case (the script `ℌ` is an
-/// `H`), so each part is lowered again, by the Unicode default mapping.
+/// letters are kept: itself for them and for ASCII, and what
+/// [`fold_other_lower`] makes of the rest.
+#[inline]
 pub(crate) fn fold_foreign_lower(lower: char, emit: &mut impl FnMut(char)) {
-    if lower.is_ascii() || OWN_LETTERS.contains(&lower) {
+    if lower.is_ascii() || is_own_letter(lower) {
         emit(lower);
+    } else {
+        fold_other_lower(lower, emit);
+    }
+}
+
+/// [`fold_foreign`] for a lower-case letter. A part of its decomposition can
+/// be a capital all the same (the script `ℌ` is an `H`, the mathematical `𝚨`
+/// an `Α`), so each part is lowered again, by the Unicode default mapping.
+/// Out of line, so that the letters of Turkish text pass it by quickly.
+#[inline(never)]
+fn fold_other_lower(lower: char, emit: &mut impl FnMut(char)) {
+    fold_foreign(lower, &mut |part| {
+        if part == lower {
+            emit(part);
+        } else {
+            part.to_lowercase().for_each(&mut *emit);
+        }
+    });
+}
+
+/// Hands `emit` what the accent folds, and so the sort key, make of one
+/// character that is neither ASCII nor a letter of [`is_own_letter`], its
+/// case kept:
+///
+/// - A letter that its mark makes another letter, not an accented one, stays
+///   ([`stays_whole`]).
+/// - Anything else folds to its compatibility decomposition without the
+///   marks: `é` to `e`, `ё` to `е`, `ﬁ` to `fi`, `²` to `2`, `ﻣ` to `م`. What
+///   comes out is read once more, so that a letter of the table gives its
+///   entry (`ǽ` is `ae`) and a letter that stays comes out whole (`㌀` is
+///   `アパート`, `㉮` is `가`).
+/// - A spacing accent (`´ ¨ ¸ ˘`, the Greek and kana ones) decomposes to a
+///   space and a mark. Folded that way it would split the word it stands in
+///   ("Ankara´da"), so it stays, punctuation as an apostrophe is. A
+///   character that is not whitespace never folds to whitespace.
+/// - The halfwidth sound marks `ﾞ` and `ﾟ` decompose to marks alone. They
+///   stay, so that "ﾊﾞ" is not "ﾊ"; a combining mark goes.
+fn fold_foreign(ch: char, emit: &mut impl FnMut(char)) {
+    if stays_whole(ch) {
+        emit(ch);
         return;
     }
-    if let Some((_, replacement)) = FOLDED_LETTERS.iter().find(|(letter, _)| *letter == lower) {
-        replacement.chars().for_each(emit);
+    let mut base = None;
+    // One letter under its marks, which is what almost every character is.
+    let mut single = true;
+    let mut spacing = false;
+    decompose_compatible(ch, |part| {
+        if is_combining_mark(part) {
+            single &= !is_kana_sound_mark(part);
+            return;
+        }
+        single &= base.is_none();
+        spacing |= part.is_whitespace();
+        base = Some(part);
+    });
+    let Some(base) = base else {
+        if !is_combining_mark(ch) {
+            emit(ch);
+        }
         return;
+    };
+    if spacing && !ch.is_whitespace() {
+        emit(ch);
+    } else if single {
+        fold_base(base, emit);
+    } else {
+        for part in ch.nfkc() {
+            if stays_whole(part) {
+                emit(part);
+                continue;
+            }
+            decompose_canonical(part, |part| {
+                if !is_combining_mark(part) {
+                    fold_base(part, emit);
+                }
+            });
+        }
     }
-    for part in lower.nfkd().filter(|part| !is_combining_mark(*part)) {
-        part.to_lowercase().for_each(&mut *emit);
+}
+
+/// Hands `emit` the entry of `base` in the table, or `base` itself.
+fn fold_base(base: char, emit: &mut impl FnMut(char)) {
+    match folded_letter(base) {
+        Some(letters) => letters.chars().for_each(emit),
+        None => emit(base),
     }
+}
+
+/// Whether `ch` is a letter of another script that an accent fold leaves
+/// whole, because its mark makes it another letter and not an accented one:
+///
+/// - `й`, the one Cyrillic letter with a mark that the root collation of
+///   CLDR gives a place of its own. The others it reads as accented (`ё` as
+///   `е`, `ї` as `і`, `ў` as `у`), and so does this fold; whole, they would
+///   sort by code point after `я`, far from where any alphabet has them.
+/// - Kana: a sound mark changes the consonant, `カ` "ka" to `ガ` "ga".
+/// - Hangul: a syllable decomposes to its letters, which nobody would read
+///   as the same text, and NFC composes them again. The letters on their own
+///   (`ㅋㅋ`) are compatibility characters that would come apart likewise.
+const fn stays_whole(ch: char) -> bool {
+    matches!(
+        ch,
+        'й' | 'Й'
+            | '\u{3041}'..='\u{3096}'
+            | '\u{309D}'..='\u{309E}'
+            | '\u{30A1}'..='\u{30FA}'
+            | '\u{30FC}'..='\u{30FE}'
+            | '\u{3131}'..='\u{318E}'
+            | '\u{AC00}'..='\u{D7A3}'
+    )
+}
+
+/// Whether `mark` is one of the two kana sound marks, U+3099 and U+309A.
+const fn is_kana_sound_mark(mark: char) -> bool {
+    matches!(mark, '\u{3099}' | '\u{309A}')
 }
 
 /// The ASCII letter one of the six Turkish letters stands in for in an
@@ -474,9 +619,11 @@ const fn own_letter_to_ascii_any_case(ch: char) -> char {
     }
 }
 
-/// Whether `ch` is one of the six Turkish letters or `İ`, in either case.
-/// (`I` is ASCII and never reaches the fold.)
-const fn is_own_letter_any_case(ch: char) -> bool {
+/// Whether `ch` is one of the six letters Turkish has of its own, `ç ğ ı ö ş
+/// ü`, or `İ`, in either case (`I` is ASCII and never reaches the fold). They
+/// are letters, not accented forms of `c g i o s u`, so an accent fold leaves
+/// them alone unless asked to fold everything.
+const fn is_own_letter(ch: char) -> bool {
     matches!(
         ch,
         'ç' | 'ğ' | 'ı' | 'ö' | 'ş' | 'ü' | 'Ç' | 'Ğ' | 'İ' | 'Ö' | 'Ş' | 'Ü'
@@ -503,28 +650,28 @@ pub(crate) fn fold_cow<'a>(text: &'a str, options: &FoldOptions) -> Cow<'a, str>
 /// with a combining mark that follows, and the accent folds that expand
 /// letters drop every mark.
 fn fold_if_changed(text: &str, options: &FoldOptions) -> Option<String> {
-    let mut out: Option<String> = None;
     let mut state = State::default();
-    for (byte, ch) in text.char_indices() {
+    let mut chars = text.char_indices();
+    let mut out = loop {
+        let (byte, ch) = chars.next()?;
         let kept = state.admit(ch, options);
-        if let Some(out) = out.as_mut() {
-            if kept {
-                fold_char(ch, options, &mut |folded| out.push(folded));
-            }
-            continue;
-        }
         if kept && is_unchanged(ch, options) {
             continue;
         }
         // The first character that changes: copy what came before it.
-        let mut started = String::with_capacity(text.len());
-        started.push_str(text.get(..byte).unwrap_or(""));
+        let mut out = String::with_capacity(text.len());
+        out.push_str(text.get(..byte).unwrap_or(""));
         if kept {
-            fold_char(ch, options, &mut |folded| started.push(folded));
+            fold_char(ch, options, &mut |folded| out.push(folded));
         }
-        out = Some(started);
+        break out;
+    };
+    for (_, ch) in chars {
+        if state.admit(ch, options) {
+            fold_char(ch, options, &mut |folded| out.push(folded));
+        }
     }
-    out
+    Some(out)
 }
 
 /// `out` composed again when a character expanded into several (`ß` to
@@ -573,18 +720,18 @@ pub(crate) fn ascii_lowercase(text: &str, capital_i_to_i: bool) -> Cow<'_, str> 
     if capital_i_to_i || !rest.contains(&b'I') {
         return Cow::Owned(text.to_ascii_lowercase());
     }
-    // Each `I` grows by a byte; one pass over the bytes writes the rest.
+    // Each `I` grows by a byte. What lies between two of them is copied whole,
+    // and all of it lowered in one pass, which leaves an `ı` as it is.
     let capital_is = rest.iter().filter(|&&b| b == b'I').count();
-    let mut out = Vec::with_capacity(text.len().saturating_add(capital_is));
-    for &byte in bytes {
-        if byte == b'I' {
-            out.extend_from_slice("ı".as_bytes());
-        } else {
-            out.push(byte.to_ascii_lowercase());
-        }
+    let mut out = String::with_capacity(text.len().saturating_add(capital_is));
+    let mut parts = text.split('I');
+    out.push_str(parts.next().unwrap_or(""));
+    for part in parts {
+        out.push('ı');
+        out.push_str(part);
     }
-    // ASCII bytes and the bytes of `ı` are valid UTF-8; the fallback is unreachable.
-    Cow::Owned(String::from_utf8(out).unwrap_or_default())
+    out.make_ascii_lowercase();
+    Cow::Owned(out)
 }
 
 /// NFC, then the case-preserving accent fold, borrowing the text when
@@ -594,24 +741,18 @@ fn accent_fold_cow(text: &str, all: bool) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     }
     let text = nfc(text);
-    let mut out: Option<String> = None;
-    for (byte, ch) in text.char_indices() {
-        if let Some(out) = out.as_mut() {
-            fold_accent_char(ch, all, &mut |folded| out.push(folded));
-            continue;
-        }
-        if ch.is_ascii() || is_accent_unchanged(ch, all) {
-            continue;
-        }
-        let mut started = String::with_capacity(text.len());
-        started.push_str(text.get(..byte).unwrap_or(""));
-        fold_accent_char(ch, all, &mut |folded| started.push(folded));
-        out = Some(started);
+    let first = text
+        .char_indices()
+        .find(|&(_, ch)| !ch.is_ascii() && !is_accent_unchanged(ch, all));
+    let Some((unchanged, rest)) = first.and_then(|(byte, _)| text.split_at_checked(byte)) else {
+        return text;
+    };
+    let mut out = String::with_capacity(text.len());
+    out.push_str(unchanged);
+    for ch in rest.chars() {
+        fold_accent_char(ch, all, &mut |folded| out.push(folded));
     }
-    match out {
-        Some(folded) => Cow::Owned(folded),
-        None => text,
-    }
+    Cow::Owned(out)
 }
 
 /// Whether [`fold_accent_char`] emits exactly `ch` for `ch`.
@@ -625,37 +766,24 @@ fn is_accent_unchanged(ch: char, all: bool) -> bool {
     same && count == 1
 }
 
-/// What one character folds to, case kept: nothing for a combining mark,
-/// itself for ASCII and (unless `all`) for the Turkish letters, a table
-/// entry or the decomposition without its marks for the rest.
+/// What one character folds to, case kept: itself for ASCII and (unless
+/// `all`) for the Turkish letters, and what [`fold_foreign`] makes of the
+/// rest, which is nothing for a combining mark.
 fn fold_accent_char(ch: char, all: bool, emit: &mut impl FnMut(char)) {
+    let own = |c| {
+        if all {
+            own_letter_to_ascii_any_case(c)
+        } else {
+            c
+        }
+    };
     if ch.is_ascii() {
         emit(ch);
-        return;
-    }
-    if is_combining_mark(ch) {
-        return;
-    }
-    let ch = if all {
-        own_letter_to_ascii_any_case(ch)
+    } else if is_own_letter(ch) {
+        emit(own(ch));
     } else {
-        ch
-    };
-    if ch.is_ascii() || is_own_letter_any_case(ch) {
-        emit(ch);
-        return;
+        fold_foreign(ch, &mut |part| emit(own(part)));
     }
-    if let Some((_, replacement)) = FOLDED_LETTERS
-        .iter()
-        .chain(FOLDED_LETTERS_UPPER.iter())
-        .find(|(letter, _)| *letter == ch)
-    {
-        replacement.chars().for_each(emit);
-        return;
-    }
-    ch.nfkd()
-        .filter(|part| !is_combining_mark(*part))
-        .for_each(emit);
 }
 
 #[cfg(test)]
@@ -816,5 +944,147 @@ mod tests {
             "C G I I O S U c g i i o s u"
         );
         assert_eq!(ascii_fold("S\u{327}ahin"), "Sahin");
+    }
+
+    #[test]
+    fn a_spacing_accent_is_punctuation_and_stays() {
+        // Each is a space and a mark in NFKD; folded that way it would split
+        // the word in two.
+        let foreign = FoldOptions::SEARCH.fold_accents(Accents::FoldForeign);
+        for text in [
+            "Ankara´da",
+            "a¨b",
+            "a¯b",
+            "a¸b",
+            "a˘b",
+            "a˙b",
+            "a˚b",
+            "a˛b",
+            "a˜b",
+            "a˝b",
+        ] {
+            assert_eq!(accent_fold(text), text);
+            assert_eq!(ascii_fold(text), text);
+            assert_eq!(search_fold_with(text, &foreign), search_fold(text));
+            assert_eq!(
+                fold_with_map(text, &FoldOptions::ASCII).0,
+                search_fold_with(text, &FoldOptions::ASCII)
+            );
+        }
+        // Whitespace still folds to a space.
+        assert_eq!(accent_fold("a\u{a0}b"), "a b");
+        assert_eq!(search_fold_with("a\u{3000}b", &foreign), "a b");
+    }
+
+    #[test]
+    fn letters_of_other_scripts_lose_their_accents() {
+        let foreign = FoldOptions::SEARCH.fold_accents(Accents::FoldForeign);
+        for (text, folded) in [
+            ("ёлка Семён", "елка Семен"),
+            ("Ελλάδα Ϊ ΰ ᾳ", "Ελλαδα Ι υ α"),
+            ("أحمد إبراهيم قرآن", "احمد ابراهيم قران"),
+            ("Київ ў ѓ ќ", "Киів у г к"),
+        ] {
+            assert_eq!(accent_fold(text), folded, "{text}");
+            assert_eq!(ascii_fold(text), folded, "{text}");
+            assert_eq!(accent_fold(folded), folded, "{folded}");
+        }
+        // A name meets itself written without the accents, as in capitals.
+        for (accented, plain) in [
+            ("Παπαδάκη", "ΠΑΠΑΔΑΚΗ"),
+            ("Семён", "СЕМЕН"),
+            ("أحمد", "احمد"),
+        ] {
+            assert_eq!(
+                search_fold_with(accented, &foreign),
+                search_fold_with(plain, &foreign),
+                "{accented}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_letter_its_mark_makes_another_letter_stays_whole() {
+        for text in ["йод Йорк", "ガス パン", "がぎ ゔ ゞ", "한국", "ㅋㅋ ㄱㅏ"]
+        {
+            assert_eq!(accent_fold(text), text, "{text}");
+            assert_eq!(ascii_fold(text), text, "{text}");
+            assert!(matches!(ascii_fold(text), Cow::Borrowed(_)), "{text}");
+        }
+        assert_eq!(search_fold_with("ЙОД", &FoldOptions::ASCII), "йод");
+        assert_ne!(ascii_fold("ガス"), ascii_fold("カス"));
+        // Neither the letters without a mark, nor a stress mark on й.
+        assert_eq!(ascii_fold("жук 日本 й\u{301}"), "жук 日本 й");
+    }
+
+    #[test]
+    fn a_compatibility_character_folds_to_what_it_stands_for() {
+        assert_eq!(ascii_fold("ﬁ ² ℌ Ｒ ™ ǅ"), "fi 2 H R TM Dz");
+        assert_eq!(ascii_fold("µ ϐ ℵ 𝛂"), "μ β א α");
+        assert_eq!(ascii_fold("ｶﾀｶﾅ"), "カタカナ");
+        assert_eq!(ascii_fold("ﻣﺤﻤﺪ"), "محمد");
+        // Symbols, which would otherwise vanish from the sort key and words.
+        assert_eq!(ascii_fold("⼤学 ﷼ 10 ㎍"), "大学 ریال 10 μg");
+        // A letter that stays whole comes out whole; another loses its mark.
+        assert_eq!(ascii_fold("㌀ 🈓 ㉮ ゟ"), "アパート デ 가 より");
+        assert_eq!(ascii_fold("ϓ ﺃ"), "Υ ا");
+        // Case does not split them: µ and the lower case of its capital Μ meet.
+        let foreign = FoldOptions::SEARCH.fold_accents(Accents::FoldForeign);
+        assert_eq!(
+            search_fold_with("µm", &foreign),
+            search_fold_with("ΜM", &foreign)
+        );
+        // A halfwidth sound mark stays, so that voicing is not lost, and so
+        // does a character whose decomposition holds a space.
+        assert_eq!(ascii_fold("ｶﾞ"), "カﾞ");
+        assert_ne!(ascii_fold("ﾊﾞｽ"), ascii_fold("ﾊｽ"));
+        assert_eq!(ascii_fold("ﾞ ﷺ ͺ"), "ﾞ ﷺ ͺ");
+    }
+
+    #[test]
+    fn a_letter_of_the_table_folds_under_an_accent_too() {
+        assert_eq!(accent_fold("ǽ Ǽ ǿ Ǿ"), "ae AE o O");
+        assert_eq!(accent_fold("ə Ə ᵊ"), "e E e");
+        assert_eq!(
+            search_fold_with("Əliyev Ǽ", &FoldOptions::ASCII),
+            "eliyev ae"
+        );
+        // The one character that stands for an `ı`.
+        let foreign = FoldOptions::SEARCH.fold_accents(Accents::FoldForeign);
+        assert_eq!(accent_fold("𝚤"), "ı");
+        assert_eq!(ascii_fold("𝚤"), "i");
+        assert_eq!(search_fold_with("𝚤", &foreign), "i");
+        assert_eq!(search_fold_with("𝚤", &foreign.merge_dotless_i(false)), "ı");
+        // What has neither an accent nor an entry stays, as documented.
+        assert_eq!(ascii_fold("ŋ Ħ"), "ŋ Ħ");
+    }
+
+    #[test]
+    fn folding_any_character_twice_changes_nothing_more() {
+        const FOREIGN: FoldOptions = FoldOptions::SEARCH.fold_accents(Accents::FoldForeign);
+        let folds: [fn(&str) -> Cow<'_, str>; 4] = [
+            accent_fold,
+            ascii_fold,
+            |text| search_fold_with(text, &FOREIGN),
+            |text| search_fold_with(text, &FoldOptions::ASCII),
+        ];
+        for c in char::MIN..=char::MAX {
+            let mut buffer = [0; 4];
+            let text = &*c.encode_utf8(&mut buffer);
+            for (index, fold) in folds.iter().enumerate() {
+                let once = fold(text);
+                if once == text {
+                    continue;
+                }
+                assert_eq!(fold(&once), once, "{c:?} by fold {index}");
+                // Nor does anything but whitespace fold to whitespace, which
+                // the comparator's prefix skip relies on.
+                assert_eq!(
+                    once.contains(char::is_whitespace),
+                    c.is_whitespace(),
+                    "{c:?} by fold {index}"
+                );
+            }
+        }
     }
 }

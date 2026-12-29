@@ -238,11 +238,30 @@ pub const fn is_voiceless_consonant(c: char) -> bool {
 /// ```
 #[must_use]
 pub fn lowercase_char(c: char) -> char {
-    match c {
-        'I' => 'ı',
-        'İ' => 'i',
-        _ => c.to_lowercase().next().unwrap_or(c),
+    match turkish_lower(c) {
+        Some(lower) => lower,
+        None => c.to_lowercase().next().unwrap_or(c),
     }
+}
+
+/// The Turkish lower case of a character of Turkish text: ASCII and the
+/// letters of the alphabet. `None` for any other, which takes its Unicode
+/// lower case. Most characters are of the first kind, and this answers for
+/// them without a search in the table of `core`.
+#[inline]
+pub(crate) const fn turkish_lower(c: char) -> Option<char> {
+    Some(match c {
+        'I' => 'ı',
+        '\0'..='\x7f' => c.to_ascii_lowercase(),
+        'ç' | 'ğ' | 'ı' | 'ö' | 'ş' | 'ü' => c,
+        'Ç' => 'ç',
+        'Ğ' => 'ğ',
+        'İ' => 'i',
+        'Ö' => 'ö',
+        'Ş' => 'ş',
+        'Ü' => 'ü',
+        _ => return None,
+    })
 }
 
 /// The Turkish upper case of one character: `i` is `İ`, `ı` is `I`, and
@@ -259,11 +278,28 @@ pub fn lowercase_char(c: char) -> char {
 /// ```
 #[must_use]
 pub fn uppercase_char(c: char) -> char {
-    match c {
-        'i' => 'İ',
-        'ı' => 'I',
-        _ => c.to_uppercase().next().unwrap_or(c),
+    match turkish_upper(c) {
+        Some(upper) => upper,
+        None => c.to_uppercase().next().unwrap_or(c),
     }
+}
+
+/// The Turkish upper case of a character of Turkish text, as
+/// [`turkish_lower`] gives the lower.
+#[inline]
+pub(crate) const fn turkish_upper(c: char) -> Option<char> {
+    Some(match c {
+        'i' => 'İ',
+        '\0'..='\x7f' => c.to_ascii_uppercase(),
+        'Ç' | 'Ğ' | 'İ' | 'Ö' | 'Ş' | 'Ü' => c,
+        'ç' => 'Ç',
+        'ğ' => 'Ğ',
+        'ı' => 'I',
+        'ö' => 'Ö',
+        'ş' => 'Ş',
+        'ü' => 'Ü',
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -281,6 +317,15 @@ mod tests {
             assert_ne!(is_vowel(lower), is_consonant(lower), "{lower}");
             if is_vowel(lower) {
                 assert_ne!(is_back_vowel(lower), is_front_vowel(lower), "{lower}");
+            }
+        }
+        // The short way and the table of `core` say the same.
+        for c in char::MIN..=char::MAX {
+            if let Some(lower) = turkish_lower(c).filter(|_| !matches!(c, 'I' | 'İ')) {
+                assert!(c.to_lowercase().eq([lower]), "{c}");
+            }
+            if let Some(upper) = turkish_upper(c).filter(|_| c != 'i') {
+                assert!(c.to_uppercase().eq([upper]), "{c}");
             }
         }
         assert_eq!(ALPHABET.iter().filter(|&&c| is_vowel(c)).count(), 8);

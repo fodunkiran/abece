@@ -2,7 +2,8 @@
 //! encoding is described on [`ORDER`], the order itself on [`sort_key_in`].
 
 use crate::fold::fold_foreign_lower;
-use crate::nfc::{NfcChars, is_only_below_marks};
+use crate::letters::turkish_lower;
+use crate::nfc::{NfcChars, is_only_below_marks, split_common_prefix};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -32,10 +33,11 @@ pub const ORDER: &str = " 0123456789abcçdefgğhıijklmnoöpqrsştuüvwxyz";
 /// above it.
 const FIRST_KEY_CHAR: u32 = 0x2F;
 
-/// The languages that tell `I` from `ı`, by their primary subtag: Turkish
-/// and Azerbaijani. In every other language a capital `I` is the capital of
-/// `i`.
-const DOTLESS_I_LANGUAGES: [&str; 2] = ["tr", "az"];
+/// The languages that tell `I` from `ı`, by their primary language code:
+/// Turkish and Azerbaijani, in the two-letter codes of ISO 639-1 and the
+/// three-letter codes of ISO 639-2. In every other language a capital `I`
+/// is the capital of `i`.
+const DOTLESS_I_LANGUAGES: [&str; 4] = ["tr", "az", "tur", "aze"];
 
 /// Which letter a capital `I` is read as.
 ///
@@ -45,6 +47,9 @@ const DOTLESS_I_LANGUAGES: [&str; 2] = ["tr", "az"];
 /// read with [`CaseRule::Unicode`] instead, so that "BILL" and "Bill" have
 /// one key.
 ///
+/// More rules may come in a minor release, so a `match` on this type needs a
+/// wildcard arm.
+///
 /// ```
 /// use abece::{CaseRule, sort_key_in};
 ///
@@ -53,6 +58,7 @@ const DOTLESS_I_LANGUAGES: [&str; 2] = ["tr", "az"];
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum CaseRule {
     /// `I` is the capital of the dotless `ı`, and `İ` of `i`. The default.
     #[default]
@@ -63,24 +69,29 @@ pub enum CaseRule {
 
 impl CaseRule {
     /// The rule a text in `language` is read by: [`Turkish`](Self::Turkish)
-    /// where the language tells `I` from `ı` (Turkish and Azerbaijani,
-    /// whatever the region subtag and case: "tr", "tr-TR", "AZ"), and also
-    /// where no language is known, because the key is made for a mostly
-    /// Turkish collection. Any other language reads `I` as the capital of
-    /// `i`.
+    /// where the language tells `I` from `ı`, and also where no language is
+    /// known, because the key is made for a mostly Turkish collection. Any
+    /// other language reads `I` as the capital of `i`.
+    ///
+    /// The languages that tell them apart are Turkish and Azerbaijani,
+    /// recognised by their primary code in a BCP 47 tag, an ISO 639 code or
+    /// a POSIX locale, whatever the region, script, codeset and case: "tr",
+    /// "tr-TR", "tur", "tr_TR.UTF-8", "AZ", "Az-Latn-AZ".
     ///
     /// ```
     /// use abece::CaseRule;
     ///
     /// assert_eq!(CaseRule::for_language(Some("tr-TR")), CaseRule::Turkish);
     /// assert_eq!(CaseRule::for_language(Some("Az-Latn-AZ")), CaseRule::Turkish);
+    /// assert_eq!(CaseRule::for_language(Some("tur")), CaseRule::Turkish);
+    /// assert_eq!(CaseRule::for_language(Some("tr_TR.UTF-8")), CaseRule::Turkish);
     /// assert_eq!(CaseRule::for_language(None), CaseRule::Turkish);
     /// assert_eq!(CaseRule::for_language(Some("en-US")), CaseRule::Unicode);
     /// ```
     #[must_use]
     pub fn for_language(language: Option<&str>) -> Self {
         let primary = language
-            .and_then(|code| code.split(['-', '_']).next())
+            .and_then(|code| code.split(['-', '_', '.', '@']).next())
             .map(str::trim)
             .unwrap_or_default();
         if primary.is_empty()
@@ -133,19 +144,25 @@ pub fn sort_key(text: &str) -> String {
 ///   `i`, so "Işık" sorts among the dotless words and "İnce" among the
 ///   dotted ones.
 /// - A letter with accents sorts as its base letter ("é" as e, "â" as a,
-///   "ñ" as n, "ß" as ss), and compatibility forms as what they stand for
-///   ("ﬁ" as fi). Only the six letters Turkish has of its own stay apart.
+///   "ñ" as n, "ß" as ss, "ə" as e), and compatibility forms as what they
+///   stand for ("ﬁ" as fi, "µ" as μ, "㍿" as 株式会社). Only the six letters
+///   Turkish has of its own stay apart.
 /// - Digits are compared one by one, as the characters they are: "10"
 ///   comes before "2". Reading numbers as numbers is not attempted.
 /// - Any run of whitespace is one separator ("a  b" and " a b " are
 ///   "a b"), so "ab c" sorts before "abc". Other punctuation and every mark
-///   is dropped: "St. John's" is "st johns".
+///   is dropped: "St. John's" is "st johns", and a spacing accent is
+///   punctuation too, so "Ankara´da" is "ankarada", like "Ankara'da".
 /// - A letter or digit of any other script keeps its own code point, which
-///   is above every character the rules above give, so such text sorts
-///   after the Latin text, in code point order, deterministically.
+///   is above every character the rules above give, so such text sorts after
+///   the Latin text, in code point order, deterministically. Accents do not
+///   count there either ("ё" sorts as "е", "ά" as "α"), so that Greek and
+///   Russian keep the order of their alphabets; a letter its mark makes
+///   another letter ([`Accents::FoldForeign`](crate::Accents::FoldForeign)
+///   names them, "й" among them) keeps its own place.
 ///
-/// The key is meant to be stored, so its output is stable within a major
-/// version of this crate.
+/// The key is meant to be stored, so it changes only in a breaking release
+/// of this crate, as the crate's stability promise says.
 ///
 /// ```
 /// use abece::{CaseRule, sort_key_in};
@@ -160,7 +177,12 @@ pub fn sort_key_in(text: &str, rule: CaseRule) -> String {
         return ascii_sort_key(text, rule);
     }
     let mut key = String::with_capacity(text.len());
-    key.extend(sort_key_chars(text, rule));
+    let mut place = Place::default();
+    for ch in NfcChars::of(text) {
+        folded_letters(ch, rule, &mut |letter| {
+            place.stored(letter, &mut |stored| key.push(stored));
+        });
+    }
     key
 }
 
@@ -195,51 +217,145 @@ pub fn compare(a: &str, b: &str) -> Ordering {
 pub fn compare_in(a: &str, b: &str, rule: CaseRule) -> Ordering {
     if is_only_below_marks(a) && is_only_below_marks(b) {
         // Nothing composes across characters, so the two keys agree exactly
-        // where the texts do: skip the common prefix and resume both
-        // iterators in the state the prefix leaves behind.
-        let common = a
-            .as_bytes()
-            .iter()
-            .zip(b.as_bytes())
-            .take_while(|(x, y)| x == y)
-            .count();
-        let mut cut = common;
-        while !a.is_char_boundary(cut) {
-            cut = cut.saturating_sub(1);
+        // where the texts do, and what follows the common prefix decides:
+        // two letters mostly, or else both iterators, resumed in the state
+        // the prefix leaves behind.
+        let (prefix, a, b) = split_common_prefix(a, b);
+        if let Some(order) = order_of_letters(a, b, rule) {
+            return order;
         }
-        let state = prefix_state(a.get(..cut).unwrap_or(""));
-        return resume(a, cut, rule, state).cmp(resume(b, cut, rule, state));
+        let place = Place::after(prefix, rule);
+        return resume(a, rule, place).cmp(resume(b, rule, place));
     }
     sort_key_chars(a, rule).cmp(sort_key_chars(b, rule))
 }
 
-/// The key characters of `text` from byte `cut` on, in the state
-/// (`started`, `pending_separator`) the text before `cut` leaves behind.
-fn resume(text: &str, cut: usize, rule: CaseRule, state: (bool, bool)) -> SortKeyChars<'_> {
-    let mut chars = sort_key_chars(text.get(cut..).unwrap_or(""), rule);
-    (chars.started, chars.pending_separator) = state;
+/// The order of `a` and `b` by the first letters or digits of the alphabet
+/// they differ in, whatever text both of them follow: each of these is one
+/// character of the key. `None` when something else comes first, or one of the
+/// texts ends: a space, what the key drops, or a letter it folds.
+fn order_of_letters(a: &str, b: &str, rule: CaseRule) -> Option<Ordering> {
+    let (mut a, mut b) = (a.chars(), b.chars());
+    loop {
+        let x = letter_rank(a.next()?, rule)?;
+        let y = letter_rank(b.next()?, rule)?;
+        if x != y {
+            return Some(x.cmp(&y));
+        }
+    }
+}
+
+/// The rank of a letter or digit of the alphabet, in either case; `None` for
+/// any other character, a space included.
+fn letter_rank(ch: char, rule: CaseRule) -> Option<u8> {
+    rank(lower_letter(ch, rule)?).filter(|&rank| rank > 0)
+}
+
+/// The key characters of the rest of a text, in the state `place` that the
+/// text before it leaves behind.
+fn resume(rest: &str, rule: CaseRule, place: Place) -> SortKeyChars<'_> {
+    let mut chars = sort_key_chars(rest, rule);
+    chars.place = place;
     chars
 }
 
-/// The state [`SortKeyChars`] is in after `prefix`, which has no combining
-/// marks: whether a character was stored (every alphanumeric character
-/// stores at least one, every other character nothing), and whether
-/// whitespace came after the last one.
-fn prefix_state(prefix: &str) -> (bool, bool) {
-    let mut pending_separator = None;
-    for c in prefix.chars().rev() {
-        if c.is_alphanumeric() {
-            return (true, pending_separator.unwrap_or(false));
-        }
-        if c.is_whitespace() && pending_separator.is_none() {
-            pending_separator = Some(true);
+/// Where the key stands between two letters of the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Place {
+    /// At least one character was stored, so a separator may follow it.
+    started: bool,
+    /// Whitespace was seen since the last stored character.
+    pending_separator: bool,
+}
+
+impl Place {
+    /// Hands `emit` what one folded letter contributes to the key: nothing
+    /// yet for whitespace, which becomes one separator before the next stored
+    /// character; nothing for what the key drops; the stored character
+    /// otherwise, after a pending separator. A separator before the first
+    /// character, or after the last, would only tell apart text that
+    /// differs by a space.
+    fn stored(&mut self, letter: char, emit: &mut impl FnMut(char)) {
+        if let Some(stored) = stored_char(letter) {
+            // A space has a rank of its own, the separator's.
+            if stored == SEPARATOR_KEY_CHAR {
+                self.pending_separator = true;
+                return;
+            }
+            if self.pending_separator && self.started {
+                emit(SEPARATOR_KEY_CHAR);
+            }
+            self.pending_separator = false;
+            self.started = true;
+            emit(stored);
+        } else if letter.is_whitespace() {
+            self.pending_separator = true;
         }
     }
-    (false, false)
+
+    /// The place after `prefix`, which has no combining marks. Read from the
+    /// end, with each character folded as the key folds it, so that it is the
+    /// key's own and not a guess from the character's class: the last
+    /// character that stores something decides, and whitespace after it
+    /// leaves a separator pending. (A character never folds to both: one that
+    /// is not whitespace never folds to a space.)
+    fn after(prefix: &str, rule: CaseRule) -> Self {
+        let mut pending_separator = false;
+        for c in prefix.chars().rev() {
+            let (mut stores, mut space) = (false, false);
+            // Almost every prefix ends in one of these, and each stores itself.
+            if c.is_ascii_alphanumeric() {
+                stores = true;
+            } else {
+                folded_letters(c, rule, &mut |letter| {
+                    if letter.is_whitespace() {
+                        space = true;
+                    } else if stored_char(letter).is_some() {
+                        stores = true;
+                    }
+                });
+            }
+            if stores {
+                return Self {
+                    started: true,
+                    pending_separator,
+                };
+            }
+            pending_separator |= space;
+        }
+        Self {
+            started: false,
+            pending_separator,
+        }
+    }
+}
+
+/// Hands `emit` the folded letters one character of the text gives the
+/// key, before [`Place::stored`] decides what each of them stores.
+fn folded_letters(ch: char, rule: CaseRule, emit: &mut impl FnMut(char)) {
+    match lower_letter(ch, rule) {
+        // The letters of Turkish text have no accent to fold.
+        Some(lower) => emit(lower),
+        None => {
+            for lower in ch.to_lowercase() {
+                fold_foreign_lower(lower, emit);
+            }
+        }
+    }
+}
+
+/// The lower case under `rule` of a character of Turkish text, and `None` for
+/// any other. Rust's own lower case turns every `I` into an `i` and an `İ`
+/// into an `i` with a mark, losing the difference this order is about.
+fn lower_letter(ch: char, rule: CaseRule) -> Option<char> {
+    if ch == 'I' && rule == CaseRule::Unicode {
+        return Some('i');
+    }
+    turkish_lower(ch)
 }
 
 /// The characters of [`sort_key_in`]`(text, rule)`, one at a time, without
-/// building the key: what [`compare_in`] walks and [`sort_key_in`] collects.
+/// building the key: what [`compare_in`] walks.
 pub(crate) fn sort_key_chars(text: &str, rule: CaseRule) -> SortKeyChars<'_> {
     let source = if text.is_ascii() {
         Source::Ascii(text.as_bytes().iter())
@@ -250,8 +366,7 @@ pub(crate) fn sort_key_chars(text: &str, rule: CaseRule) -> SortKeyChars<'_> {
         source,
         rule,
         pending: Pending::default(),
-        pending_separator: false,
-        started: false,
+        place: Place::default(),
     }
 }
 
@@ -261,10 +376,7 @@ pub(crate) struct SortKeyChars<'a> {
     source: Source<'a>,
     rule: CaseRule,
     pending: Pending,
-    /// Whitespace was seen since the last stored character.
-    pending_separator: bool,
-    /// At least one character was stored, so a separator may follow it.
-    started: bool,
+    place: Place,
 }
 
 /// Where the characters come from: ASCII text needs no normalization.
@@ -342,44 +454,21 @@ impl Iterator for SortKeyChars<'_> {
                 return Some(ch);
             }
             let ch = self.source.next()?;
-            // The two letters Rust's own lower case gets wrong for Turkish
-            // come first: it turns every `I` into an `i` and an `İ` into an
-            // `i` with a mark, losing the difference this order is about.
-            match ch {
-                'I' if self.rule == CaseRule::Turkish => self.place('ı'),
-                'İ' => self.place('i'),
-                _ if ch.is_ascii() => self.place(ch.to_ascii_lowercase()),
-                _ => {
-                    for lower in ch.to_lowercase() {
-                        fold_foreign_lower(lower, &mut |letter| self.place(letter));
+            // Almost every character gives one, which need not wait in line.
+            let mut first = None;
+            folded_letters(ch, self.rule, &mut |letter| {
+                self.place.stored(letter, &mut |stored| {
+                    if first.is_none() {
+                        first = Some(stored);
+                    } else {
+                        self.pending.push(stored);
                     }
-                }
+                });
+            });
+            if first.is_some() {
+                return first;
             }
         }
-    }
-}
-
-impl SortKeyChars<'_> {
-    /// Queues what one folded letter contributes to the key: nothing yet for
-    /// whitespace, which becomes one separator before the next stored
-    /// character; nothing for what the key drops; the stored character
-    /// otherwise, after a pending separator. A separator before the first
-    /// character, or after the last, would only tell apart text that
-    /// differs by a space.
-    fn place(&mut self, letter: char) {
-        if letter.is_whitespace() {
-            self.pending_separator = true;
-            return;
-        }
-        let Some(stored) = stored_char(letter) else {
-            return;
-        };
-        if self.pending_separator && self.started {
-            self.pending.push(SEPARATOR_KEY_CHAR);
-        }
-        self.pending_separator = false;
-        self.started = true;
-        self.pending.push(stored);
     }
 }
 
@@ -437,34 +526,65 @@ const fn rank(letter: char) -> Option<u8> {
     })
 }
 
-/// The key of ASCII `text`: a byte loop, since every ASCII character is a
-/// digit, a letter, whitespace or dropped, and only `I` depends on the rule.
+/// The key of ASCII `text`, which is ASCII too: a byte loop over
+/// [`ASCII_KEY_BYTES`], since only `I` depends on the rule.
 fn ascii_sort_key(text: &str, rule: CaseRule) -> String {
-    let mut key = String::with_capacity(text.len());
+    let mut key = Vec::with_capacity(text.len());
     let mut pending_separator = false;
-    for byte in text.bytes() {
+    for &byte in text.as_bytes() {
         let stored = match byte {
-            b'\t'..=b'\r' | b' ' => {
-                pending_separator = true;
-                continue;
-            }
-            b'0'..=b'9' => char::from(byte),
-            b'I' if rule == CaseRule::Turkish => 'D',
-            b'A'..=b'Z' | b'a'..=b'z' => {
-                let Some(stored) = stored_char(char::from(byte.to_ascii_lowercase())) else {
-                    continue;
-                };
-                stored
-            }
-            _ => continue,
+            b'I' if rule == CaseRule::Turkish => DOTLESS_I_KEY_BYTE,
+            _ => ASCII_KEY_BYTES
+                .get(usize::from(byte))
+                .copied()
+                .unwrap_or(DROPPED),
         };
+        if stored == DROPPED {
+            continue;
+        }
+        if stored == SEPARATOR_KEY_BYTE {
+            pending_separator = true;
+            continue;
+        }
         if pending_separator && !key.is_empty() {
-            key.push(SEPARATOR_KEY_CHAR);
+            key.push(SEPARATOR_KEY_BYTE);
         }
         pending_separator = false;
         key.push(stored);
     }
-    key
+    // Every byte is ASCII; the fallback is unreachable.
+    String::from_utf8(key).unwrap_or_default()
+}
+
+/// [`SEPARATOR_KEY_CHAR`] as a byte.
+const SEPARATOR_KEY_BYTE: u8 = b'/';
+
+/// What `ı` is stored as.
+const DOTLESS_I_KEY_BYTE: u8 = b'D';
+
+/// In [`ASCII_KEY_BYTES`], a character the key drops.
+const DROPPED: u8 = 0;
+
+/// What each ASCII character is stored as, a capital as its small letter
+/// (`I` as `i`), and whitespace as the separator.
+const ASCII_KEY_BYTES: [u8; 128] = ascii_key_bytes();
+
+const fn ascii_key_bytes() -> [u8; 128] {
+    let mut bytes = [DROPPED; 128];
+    let mut left: &mut [u8] = &mut bytes;
+    let mut byte = 0_u8;
+    while let Some((slot, rest)) = left.split_first_mut() {
+        let letter = byte.to_ascii_lowercase() as char;
+        *slot = match (byte, rank(letter)) {
+            (b'\t'..=b'\r', _) => SEPARATOR_KEY_BYTE,
+            // The ranks are fewer than fifty, and the first is stored as `/`.
+            (_, Some(rank)) => SEPARATOR_KEY_BYTE.saturating_add(rank),
+            (_, None) => DROPPED,
+        };
+        left = rest;
+        byte = byte.saturating_add(1);
+    }
+    bytes
 }
 
 #[cfg(test)]
@@ -489,6 +609,16 @@ mod tests {
             assert!(previous < Some(stored), "{ranked}");
             previous = Some(stored);
         }
+        for (byte, stored) in (0_u8..).zip(ASCII_KEY_BYTES) {
+            let letter = char::from(byte);
+            let expected = match stored_char(letter.to_ascii_lowercase()) {
+                Some(stored) => stored,
+                None if letter.is_whitespace() => SEPARATOR_KEY_CHAR,
+                None => char::from(DROPPED),
+            };
+            assert_eq!(char::from(stored), expected, "{letter:?}");
+        }
+        assert_eq!(stored_char('ı'), Some(char::from(DOTLESS_I_KEY_BYTE)));
         assert_eq!(stored_char(' '), Some('/'));
         assert_eq!(stored_char('0'), Some('0'));
         assert_eq!(stored_char('9'), Some('9'));
@@ -554,6 +684,25 @@ mod tests {
             "1984",
             "10",
             "2",
+            // A spacing accent is punctuation: dropped, never a separator.
+            "a´b",
+            "a´ b",
+            "a b’",
+            "Ankara´da",
+            "Ankara'da",
+            "Ankara da",
+            "a¨",
+            "¨ a",
+            " ¸",
+            // Letters of other scripts, and symbols that stand for letters.
+            "ёлка",
+            "елка",
+            "µ",
+            "™b",
+            "a ™b",
+            "a ™ b",
+            "\u{a0}a",
+            "a\u{a0}",
         ];
         for a in texts {
             for b in texts {
@@ -563,6 +712,46 @@ mod tests {
                         sort_key_in(a, rule).cmp(&sort_key_in(b, rule)),
                         "{a:?} {b:?} {rule:?}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_letters_decide_only_where_nothing_else_comes_before() {
+        use Ordering::{Greater, Less};
+        for (a, b, rule, order) in [
+            ("kuşu", "nan", CaseRule::Turkish, Some(Less)),
+            ("ç", "C", CaseRule::Turkish, Some(Greater)),
+            ("9", "a", CaseRule::Turkish, Some(Less)),
+            ("ŞULE", "şükrü", CaseRule::Turkish, Some(Less)),
+            ("Ib", "ia", CaseRule::Turkish, Some(Less)),
+            ("Ib", "ia", CaseRule::Unicode, Some(Greater)),
+            // The end of a text, a space, what the key drops or folds.
+            ("", "a", CaseRule::Turkish, None),
+            ("ab", "AB", CaseRule::Turkish, None),
+            (" b", "a", CaseRule::Turkish, None),
+            ("a b", "ab", CaseRule::Turkish, None),
+            ("-b", "a", CaseRule::Turkish, None),
+            ("éa", "f", CaseRule::Turkish, None),
+            ("я", "a", CaseRule::Turkish, None),
+        ] {
+            assert_eq!(order_of_letters(a, b, rule), order, "{a:?} {b:?}");
+        }
+        // Every pair of short texts orders as its keys do.
+        let characters = [
+            'a', 'B', 'c', 'ı', 'I', 'i', 'İ', 'Ş', '1', ' ', '-', 'é', 'я',
+        ];
+        let mut texts = Vec::from([String::new()]);
+        for first in characters {
+            texts.push(String::from(first));
+            texts.extend(characters.map(|second| String::from_iter([first, second])));
+        }
+        for rule in [CaseRule::Turkish, CaseRule::Unicode] {
+            let keys: Vec<String> = texts.iter().map(|text| sort_key_in(text, rule)).collect();
+            for (a, key_a) in texts.iter().zip(&keys) {
+                for (b, key_b) in texts.iter().zip(&keys) {
+                    assert_eq!(compare_in(a, b, rule), key_a.cmp(key_b), "{a:?} {b:?}");
                 }
             }
         }
@@ -588,23 +777,51 @@ mod tests {
     }
 
     #[test]
-    fn long_decompositions_keep_their_order() {
-        // U+FDFA decomposes to eighteen characters, more than the inline queue holds.
-        let key = sort_key("a\u{FDFA}b");
-        let expected: String = {
-            use unicode_normalization::UnicodeNormalization;
-            let mut s = String::from(":");
-            for part in '\u{FDFA}'.nfkd() {
-                if part.is_whitespace() {
-                    s.push('/');
-                } else if let Some(stored) = stored_char(part) {
-                    s.push(stored);
-                }
-            }
-            s.push(';');
-            s
-        };
-        assert_eq!(key, expected);
+    fn the_queue_keeps_its_order_past_its_inline_slots() {
+        // The inline slots hold what one character gives the key, a
+        // separator and the characters it stores, and no character stores
+        // more than seven (the longest, "㌖", stores the six of "キロメートル").
+        // So the spill is tried directly.
+        let longest = (char::MIN..=char::MAX)
+            .map(|c| sort_key_chars(c.encode_utf8(&mut [0; 4]), CaseRule::Turkish).count())
+            .max();
+        assert_eq!(longest, Some(6));
+        assert_eq!(sort_key("㌖"), "キロメートル");
+        let mut pending = Pending::default();
+        let letters: Vec<char> = ('a'..='l').collect();
+        for &letter in &letters {
+            pending.push(letter);
+        }
+        let popped: Vec<char> = core::iter::from_fn(|| pending.pop()).collect();
+        assert_eq!(popped, letters);
+        pending.push('x');
+        assert_eq!(pending.pop(), Some('x'));
+        assert_eq!(pending.pop(), None);
+    }
+
+    #[test]
+    fn a_ligature_of_another_script_is_one_character_of_the_key() {
+        // U+FDFA decomposes to eighteen Arabic characters and spaces; as a
+        // letter of another script it keeps its own code point.
+        assert_eq!(sort_key("a\u{FDFA}b"), ":\u{FDFA};");
         assert_eq!(compare("a\u{FDFA}b", "a\u{FDFA}c"), Ordering::Less);
+        assert_eq!(sort_key("㎯"), "O:>P2");
+    }
+
+    #[test]
+    fn the_place_after_a_prefix_is_the_iterators_own() {
+        for prefix in [
+            "", "a", "a ", "a  ", "a b", "a ´", "a´", " ", "´", "a\u{a0}", "a -", "- a", "ª ",
+        ] {
+            for rule in [CaseRule::Turkish, CaseRule::Unicode] {
+                let mut chars = sort_key_chars(prefix, rule);
+                chars.by_ref().for_each(drop);
+                assert_eq!(
+                    Place::after(prefix, rule),
+                    chars.place,
+                    "{prefix:?} {rule:?}"
+                );
+            }
+        }
     }
 }

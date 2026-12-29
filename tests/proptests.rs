@@ -25,9 +25,11 @@ use abece::{
 };
 use proptest::prelude::*;
 
-/// Turkish and Latin text with the marks and scripts that matter.
+/// Turkish and Latin text with the marks and scripts that matter: spacing
+/// accents (a space and a mark in NFKD), letters of other scripts with and
+/// without accents, and symbols that stand for Latin letters.
 fn text() -> impl Strategy<Value = String> {
-    "[a-zA-ZçÇğĞıIiİöÖşŞüÜâÂîÎûÛéÉßẞﬁ0-9 \t.,'\\-\u{300}\u{307}\u{308}\u{327}\u{331}Ωж日]{0,24}"
+    "[a-zA-ZçÇğĞıIiİöÖşŞüÜâÂîÎûÛéÉßẞﬁəǽ0-9 \t.,'\\-\u{300}\u{307}\u{308}\u{327}\u{331}Ωж日´¨¸˘ёйάガ한أำ™µ\u{a0}]{0,24}"
 }
 
 fn options() -> impl Strategy<Value = FoldOptions> {
@@ -112,8 +114,7 @@ proptest! {
         prop_assert_eq!(lowercase(&titlecase(&s)).into_owned(), lowercase(&s).into_owned());
         prop_assert!(eq_ignore_case(&s, &uppercase(&s)));
         prop_assert!(eq_ignore_case(&s, &lowercase(&s)));
-        // Neither does case change the sort key (outside ligatures such as
-        // ﬁ, whose upper case is a plain FI).
+        // Neither does case change the sort key.
         prop_assert_eq!(sort_key(&uppercase(&s)), sort_key(&s));
     }
 
@@ -121,9 +122,17 @@ proptest! {
     fn the_search_fold_is_the_lower_case_with_the_is_merged(s in text()) {
         prop_assert_eq!(search_fold(&s).into_owned(), lowercase(&s).replace('ı', "i"));
         prop_assert_eq!(search_fold_with(&s, &FoldOptions::SEARCH.merge_dotless_i(false)).into_owned(), lowercase(&s).into_owned());
-        // The ASCII fold leaves only ASCII, except letters of other scripts.
+        // The ASCII fold leaves only ASCII, except lower-case letters of other
+        // scripts ("µ" folds to the Greek "μ") and the spacing accents, which
+        // are punctuation ("¨" and U+0300 compose to the Greek "῭", a spacing
+        // accent too). A Latin letter left over, the ligature "ﬁ" or a
+        // capital, fails.
+        use unicode_normalization::UnicodeNormalization;
         let ascii = search_fold_with(&s, &FoldOptions::ASCII);
-        prop_assert!(ascii.chars().all(|c| c.is_ascii() || "ωж日".contains(c)), "{}", ascii);
+        let latin = |c: char| matches!(u32::from(c), 0..=0x2FF | 0x1D00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF | 0xAB30..=0xAB6F | 0xFB00..=0xFB06 | 0xFF21..=0xFF5A);
+        let other_script = |c: char| c.is_alphabetic() && !latin(c) && !c.is_uppercase();
+        let spacing_accent = |c: char| !c.is_whitespace() && c.nfkd().any(char::is_whitespace);
+        prop_assert!(ascii.chars().all(|c| c.is_ascii() || other_script(c) || spacing_accent(c)), "{}", ascii);
     }
 
     #[test]
@@ -173,6 +182,24 @@ proptest! {
             for (i, start) in map.as_slice().iter().enumerate() {
                 prop_assert!(s.is_char_boundary(*start), "entry {} is {}", i, start);
             }
+            // A range covers every character that produced a byte of it, no
+            // other that produced anything, and cuts the original at its
+            // characters. Two that meet share a character only where they
+            // meet inside one.
+            let starts = map.as_slice();
+            for cut in 0..=folded.len() {
+                for (start, end) in [(0, cut), (cut, folded.len())] {
+                    let range = map.original_range(&s, start, end);
+                    prop_assert!(s.get(range.clone()).is_some(), "{:?}", range);
+                    for (byte, at) in starts[..folded.len()].iter().enumerate() {
+                        let touched = starts[start..end].contains(at);
+                        prop_assert_eq!(range.contains(at), touched, "byte {}, {:?}", byte, range);
+                    }
+                }
+                let (before, after) = (map.original_range(&s, 0, cut), map.original_range(&s, cut, folded.len()));
+                let inside = cut > 0 && cut < folded.len() && starts[cut - 1] == starts[cut];
+                prop_assert_eq!(cut > 0 && before.end > after.start, inside, "cut at {}", cut);
+            }
         }
         // Without a map, the fold normalizes first; on NFC text the two agree.
         let (folded, _) = fold_with_map(&nfc(&s), &o);
@@ -215,7 +242,7 @@ proptest! {
             let _ = attach_spoken(&s, &s, suffix);
         }
         let _ = (Harmony::of(&s), Harmony::of_word(&s));
-        prop_assert_eq!(CaseRule::for_language(Some(&s)) == CaseRule::Turkish, s.split(['-', '_']).next().map(str::trim).is_none_or(|p| p.is_empty() || p.eq_ignore_ascii_case("tr") || p.eq_ignore_ascii_case("az")));
+        prop_assert_eq!(CaseRule::for_language(Some(&s)) == CaseRule::Turkish, s.split(['-', '_', '.', '@']).next().map(str::trim).is_none_or(|p| p.is_empty() || ["tr", "az", "tur", "aze"].iter().any(|code| p.eq_ignore_ascii_case(code))));
     }
 
     #[test]
@@ -240,6 +267,27 @@ proptest! {
         prop_assert_eq!(locative.starts_with('t'), h.ends_voiceless());
         prop_assert_eq!(h.suffix(Suffix::LocativeRelative), format!("{locative}ki"));
         prop_assert_eq!(h.suffix(Suffix::Ablative), format!("{locative}n"));
+    }
+
+    #[test]
+    fn a_roman_numeral_and_a_dotted_abbreviation_keep_their_capitals(
+        numeral in "[IVX]{2,6}",
+        parts in prop::collection::vec("[A-ZÇİÖŞÜ]", 2..5),
+        word in "[ABCÇDEFGHİJKLMNOÖPRSŞTUÜYZ][a-zçğıöşü]{1,8}",
+    ) {
+        let initials = parts.iter().map(|letter| format!("{letter}.")).collect::<String>();
+        for text in [
+            format!("{word} {numeral}"),
+            format!("{numeral}. {word}"),
+            format!("{word}-{numeral}"),
+            format!("{word} {initials}"),
+            format!("{initials} {word}"),
+            format!("{initials}{word}"),
+        ] {
+            prop_assert_eq!(titlecase(&text).into_owned(), text.as_str());
+            prop_assert_eq!(titlecase(&lowercase(&initials)).into_owned(), initials.as_str());
+        }
+        prop_assert_eq!(titlecase(&uppercase(&format!("{initials} {word}"))).into_owned(), format!("{initials} {word}"));
     }
 
     #[test]

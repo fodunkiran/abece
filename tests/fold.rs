@@ -165,9 +165,9 @@ proptest! {
     }
 
     #[test]
-    fn uppercase_matches_the_model_on_composed_text(s in "[a-zA-ZçÇğĞıIiİöÖşŞüÜ0-9 .ß]{0,24}") {
-        // The model does not normalize and does not read i + U+0307 as
-        // one İ; on text without that sequence the two agree.
+    fn uppercase_matches_the_model_on_composed_text(s in "[a-zA-ZçÇğĞıIiİöÖşŞüÜ0-9 .ßﬁﬃ]{0,24}") {
+        // The model does not normalize and does not read i + U+0307 as one
+        // İ, nor a mark after a ligature; on text without marks the two agree.
         prop_assert_eq!(uppercase(&s), plain::uppercase(&s));
     }
 }

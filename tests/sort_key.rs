@@ -159,6 +159,8 @@ fn accents_fold_to_the_base_letter() {
         ("Œuvre", "oeuvre"),
         ("Łódź", "lodz"),
         ("Ødegård", "odegard"),
+        ("Məmmədov", "memmedov"),
+        ("Ǽ ǿ", "ae o"),
         ("ﬁnal", "final"),
         ("Ｒoman", "roman"),
     ] {
@@ -219,6 +221,73 @@ fn other_scripts_sort_after_every_latin_letter_in_code_point_order() {
 }
 
 #[test]
+fn other_scripts_keep_the_order_of_their_alphabet_whatever_their_accents() {
+    for words in [
+        // Greek and Russian as ICU orders them.
+        &[
+            "Αβγό",
+            "Αθήνα",
+            "Άλφα",
+            "Άνθρωπος",
+            "Βιβλίο",
+            "Ελλάδα",
+            "Ένας",
+            "Έρωτας",
+            "Ζωή",
+            "Ήλιος",
+            "Ημέρα",
+            "Ίσως",
+            "Καλημέρα",
+            "Όνομα",
+            "Ουρανός",
+            "Υγεία",
+            "Ύπνος",
+            "Ψυχή",
+            "Ώρα",
+        ][..],
+        &[
+            "Андреев",
+            "Андрей",
+            "Ёж",
+            "Ежевика",
+            "Ёлка",
+            "Ель",
+            "Жук",
+            "Игра",
+            "Идиот",
+            "Йогурт",
+            "Йорк",
+            "Лес",
+            "Мёд",
+            "Медведь",
+            "Мечта",
+            "Толстов",
+            "Толстой",
+            "Яблоко",
+        ],
+        // Hangul syllables are laid out in the order of the alphabet.
+        &["가나", "각자", "강", "나라", "달", "라면", "서울", "학교"],
+    ] {
+        let mut shuffled = words.to_vec();
+        shuffled.reverse();
+        assert_eq!(sorted(&shuffled), words);
+    }
+    // An accent, or its absence in capitals, does not move a word.
+    for (accented, plain) in [
+        ("Παπαδάκη", "ΠΑΠΑΔΑΚΗ"),
+        ("Семён", "СЕМЕН"),
+        ("أحمد", "احمد"),
+    ] {
+        assert_eq!(sort_key(accented), sort_key(plain), "{accented}");
+    }
+    // Where the mark makes another letter, it does.
+    for (one, other) in [("й", "и"), ("ガス", "カス"), ("ﾊﾞｽ", "ﾊｽ"), ("가", "각")]
+    {
+        assert_ne!(sort_key(one), sort_key(other), "{one}");
+    }
+}
+
+#[test]
 fn nothing_makes_an_empty_key() {
     assert_eq!(sort_key(""), "");
     assert_eq!(sort_key("   "), "");
@@ -259,6 +328,12 @@ fn only_a_language_that_tells_i_from_dotless_i_reads_a_capital_i_as_dotless() {
         Some("tr_TR"),
         Some("az"),
         Some("Az-Latn-AZ"),
+        Some("tur"),
+        Some("TUR"),
+        Some("aze"),
+        Some("tr.UTF-8"),
+        Some("tr_TR.UTF-8"),
+        Some("tr_TR.UTF-8@euro"),
     ] {
         assert_eq!(
             CaseRule::for_language(turkish),
@@ -266,7 +341,15 @@ fn only_a_language_that_tells_i_from_dotless_i_reads_a_capital_i_as_dotless() {
             "{turkish:?}"
         );
     }
-    for other in [Some("en"), Some("en-US"), Some("de"), Some("zz")] {
+    for other in [
+        Some("en"),
+        Some("en-US"),
+        Some("de"),
+        Some("zz"),
+        Some("eng"),
+        Some("en_US.UTF-8"),
+        Some("trk"),
+    ] {
         assert_eq!(
             CaseRule::for_language(other),
             CaseRule::Unicode,
@@ -314,7 +397,18 @@ fn a_title_in_english_sorts_among_the_dotted_words_and_a_turkish_one_among_the_d
 /// alphabets, with accents, ligatures, digits, punctuation, every kind of
 /// whitespace, decomposed letters and other scripts.
 fn title() -> impl Strategy<Value = String> {
-    "[a-zA-ZçÇğĞıIiİöÖşŞüÜâÂîÎûÛéÉñÑßẞæÆœŒøØđĐðÐłŁþÞﬁＲℌ0-9 \t\n\u{a0}\u{3000}.,:;'\"«»…\\-\u{300}\u{306}\u{307}\u{308}\u{327}ΩωжЖ日١]{0,24}"
+    "[a-zA-ZçÇğĞıIiİöÖşŞüÜâÂîÎûÛéÉñÑßẞæÆœŒøØđĐðÐłŁþÞəƏǽﬁＲℌ0-9 \t\n\u{a0}\u{3000}.,:;'\"«»…´\\-\u{300}\u{306}\u{307}\u{308}\u{327}ΩωάжЖёйЙアガ한ﾊﾞأำµ㌀日١]{0,24}"
+}
+
+#[test]
+fn every_character_has_the_key_the_model_gives_it() {
+    // Generated text reaches few of the characters a rule about whole
+    // scripts is about, so each is tried once.
+    for c in char::MIN..=char::MAX {
+        let mut buffer = [0; 4];
+        let text = &*c.encode_utf8(&mut buffer);
+        assert_eq!(sort_key(text), plain::sort_key(text), "{c:?}");
+    }
 }
 
 proptest! {

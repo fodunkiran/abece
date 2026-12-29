@@ -1,4 +1,4 @@
-//! Lower case and case-insensitive equality: abece against the standard
+//! Case mapping and case-insensitive equality: abece against the standard
 //! library (language-blind), ICU4X's `icu_casemap` with the Turkish locale,
 //! and focaccia's Turkic case folding.
 #![allow(
@@ -54,6 +54,20 @@ fn uppercase(c: &mut Criterion) {
     group.finish();
 }
 
+/// Text in capitals, as a register or a court gives it. Neither the standard
+/// library nor ICU4X maps a whole text to title case.
+fn titlecase(c: &mut Criterion) {
+    let mut group = c.benchmark_group("titlecase");
+    for (name, text) in inputs::all() {
+        let text = abece::uppercase(&text).into_owned();
+        group.throughput(Throughput::Bytes(text.len() as u64));
+        group.bench_with_input(BenchmarkId::new("abece", name), &text, |b, text| {
+            b.iter(|| abece::titlecase(black_box(text)));
+        });
+    }
+    group.finish();
+}
+
 fn eq_ignore_case(c: &mut Criterion) {
     let mut group = c.benchmark_group("eq_ignore_case");
     for (name, text) in inputs::all() {
@@ -86,5 +100,5 @@ fn eq_ignore_case(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, lowercase, uppercase, eq_ignore_case);
+criterion_group!(benches, lowercase, uppercase, titlecase, eq_ignore_case);
 criterion_main!(benches);

@@ -2,9 +2,10 @@
 //! names and company types joined: "A.Ş." is one word, "T.C." is one word.
 //!
 //! A token is a run of alphanumeric characters (combining marks stay with
-//! their letter). Everything else separates tokens, and a token remembers
-//! whether a full stop followed it, which is what tells an initial ("A.")
-//! from a one-letter word.
+//! their letter; a mark with no letter before it, such as the variation
+//! selector of an emoji, starts nothing). Everything else separates tokens,
+//! and a token remembers whether a full stop followed it, which is what
+//! tells an initial ("A.") from a one-letter word.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -113,6 +114,12 @@ pub struct Tokens<'a> {
     drop_apostrophe_suffix: bool,
 }
 
+/// Whether `c` starts a token: a letter or a digit, but not one of the marks
+/// Unicode counts as alphabetic (Arabic harakat, U+0345).
+fn starts_token(c: char) -> bool {
+    c.is_ascii_alphanumeric() || (c.is_alphanumeric() && !is_combining_mark(c))
+}
+
 /// Whether `c` continues a token.
 fn is_token_char(c: char) -> bool {
     c.is_alphanumeric() || is_combining_mark(c)
@@ -120,7 +127,7 @@ fn is_token_char(c: char) -> bool {
 
 /// Whether `c` is an apostrophe, in any of the forms keyboards and word
 /// processors produce.
-const fn is_apostrophe(c: char) -> bool {
+pub(crate) const fn is_apostrophe(c: char) -> bool {
     matches!(c, '\'' | '’' | '‘' | '`' | '´')
 }
 
@@ -130,10 +137,11 @@ impl<'a> Iterator for Tokens<'a> {
     fn next(&mut self) -> Option<Token<'a>> {
         let rest = self.text.get(self.pos..)?;
         let mut chars = rest.char_indices().peekable();
-        // Skip to the start of the next token.
+        // Skip to the start of the next token: a mark on its own is skipped
+        // like punctuation ("❤️" leaves its variation selector behind).
         let start = loop {
             let (offset, c) = chars.next()?;
-            if is_token_char(c) {
+            if starts_token(c) {
                 break offset;
             }
         };
@@ -221,8 +229,16 @@ pub fn join_initials<'a>(tokens: impl IntoIterator<Item = Token<'a>>) -> Vec<Str
 /// let options = WordOptions::new().fold(FoldOptions::SEARCH).join_initials(false);
 /// assert_eq!(words_with("Deniz A.Ş.", &options), ["deniz", "a", "ş"]);
 /// ```
+///
+/// With the `serde` feature, a field missing from what is read takes its
+/// value from [`WordOptions::new`], the default, so that settings stored
+/// before a field existed still read. A `fold` that is there but lacks a
+/// switch is read as [`FoldOptions`] reads it, with the switch from
+/// [`FoldOptions::SEARCH`], not from the ASCII fold of [`WordOptions::new`];
+/// settings written by this crate always hold every switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct WordOptions {
     fold: FoldOptions,
     join_initials: bool,
@@ -362,6 +378,18 @@ mod tests {
         assert_eq!(
             texts(tokenize("D'Angelo")),
             [("D", false), ("Angelo", false)]
+        );
+        // A mark with no letter before it starts nothing: the variation
+        // selector of "❤️", a stray accent.
+        assert_eq!(
+            texts(tokenize("Ali ❤️ Veli")),
+            [("Ali", false), ("Veli", false)]
+        );
+        assert_eq!(texts(tokenize("\u{301}a \u{301}")), [("a", false)]);
+        // Marks with the Alphabetic property start nothing either.
+        assert_eq!(
+            texts(tokenize("\u{64E} \u{345}a \u{301}b")),
+            [("a", false), ("b", false)]
         );
     }
 
