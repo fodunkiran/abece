@@ -45,6 +45,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-features
 
+  semver:
+    name: semver against the last release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      # Compares the public API with the latest release on crates.io and
+      # fails on a change the version in Cargo.toml does not allow: a
+      # breaking change needs its version bump in the same push.
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          rust-toolchain: manual
+
   msrv:
     name: minimum supported Rust
     runs-on: ubuntu-latest
