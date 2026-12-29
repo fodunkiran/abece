@@ -23,7 +23,7 @@ default = ["std"]
 std = ["unicode-normalization/std"]
 # `Serialize` and `Deserialize` for the option and date types.
 serde = ["dep:serde"]
-# Conversions between this crate's `Date` and `Weekday` and jiff's.
+# Conversions between this crate's `Date` and `Weekday` and jiff 1's.
 jiff = ["dep:jiff"]
 
 [dependencies]
@@ -32,7 +32,7 @@ jiff = ["dep:jiff"]
 # carries the Unicode tables that `core` lacks; it is `no_std` with `alloc`.
 unicode-normalization = { version = "0.1.26", default-features = false }
 serde = { version = "1.0", default-features = false, features = ["derive"], optional = true }
-jiff = { version = "0.2", default-features = false, optional = true }
+jiff = { version = "1.0", default-features = false, optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
@@ -40,7 +40,6 @@ focaccia = "2.5"
 icu_casemap = "2.4"
 icu_collator = "2.4"
 icu_locale_core = "2.4"
-jiff = "0.2"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 serde_json = "1.0"
 

@@ -1,12 +1,15 @@
 //! The names of the months and the days of the week, and dates written
-//! out: "25 Temmuz 2026 Cumartesi", "20 Temmuz – 31 Ağustos 2026".
+//! out: "25 Temmuz 2026 Cumartesi", "19–25 Ekim 2026", "20 Temmuz – 31
+//! Ağustos 2026".
 //!
 //! A [`Date`] is a plain year, month and day; it knows its weekday and its
 //! Turkish spellings and nothing about time zones or arithmetic. With the
-//! `jiff` feature it converts from and to `jiff::civil::Date`.
+//! `jiff` feature it converts from and to jiff 1's `civil::Date`.
 
 use alloc::string::String;
 use core::fmt;
+
+use crate::fold::{FoldOptions, search_fold_with};
 
 /// A month of the year.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -53,6 +56,8 @@ impl Month {
     /// assert_eq!(Month::from_number(13), None);
     /// assert_eq!(Month::from_number(0), None);
     /// ```
+    ///
+    /// [`from_name`](Self::from_name) reads a month's name instead.
     #[must_use]
     pub const fn from_number(number: u8) -> Option<Self> {
         Some(match number {
@@ -70,6 +75,32 @@ impl Month {
             12 => Month::December,
             _ => return None,
         })
+    }
+
+    /// The month called `name`: its [name](Self::name) or its [short
+    /// name](Self::short_name), in any case under the Turkish rules and
+    /// with or without the Turkish letters ("Ağustos", "AĞUSTOS",
+    /// "agustos", "Ağu"), with any whitespace around it. `None` for
+    /// anything else.
+    ///
+    /// ```
+    /// use abece::date::Month;
+    ///
+    /// assert_eq!(Month::from_name("Temmuz"), Some(Month::July));
+    /// assert_eq!(Month::from_name("AĞUSTOS"), Some(Month::August));
+    /// assert_eq!(Month::from_name("MAYIS"), Some(Month::May));
+    /// assert_eq!(Month::from_name("subat"), Some(Month::February));
+    /// assert_eq!(Month::from_name(" Eyl "), Some(Month::September));
+    /// assert_eq!(Month::from_name("July"), None);
+    /// ```
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        let folded = search_fold_with(name.trim(), &FoldOptions::ASCII);
+        Month::ALL
+            .into_iter()
+            .zip(ASCII_NAMES)
+            .find(|(_, (full, short))| folded == *full || folded == *short)
+            .map(|(month, _)| month)
     }
 
     /// The month's number, `1` to `12`.
@@ -162,6 +193,24 @@ impl Month {
         }
     }
 }
+
+/// The names and the short names of the months in the ASCII fold, as
+/// [`Month::from_name`] compares them (`tests` checks them against the
+/// folds of [`Month::name`] and [`Month::short_name`]).
+const ASCII_NAMES: [(&str, &str); 12] = [
+    ("ocak", "oca"),
+    ("subat", "sub"),
+    ("mart", "mar"),
+    ("nisan", "nis"),
+    ("mayis", "may"),
+    ("haziran", "haz"),
+    ("temmuz", "tem"),
+    ("agustos", "agu"),
+    ("eylul", "eyl"),
+    ("ekim", "eki"),
+    ("kasim", "kas"),
+    ("aralik", "ara"),
+];
 
 /// Whether `year` is a leap year of the Gregorian calendar.
 ///
@@ -300,8 +349,12 @@ pub struct Date {
 }
 
 /// How a [`Date`] is written out.
+///
+/// More styles may come in a minor release, so a `match` on this type needs
+/// a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum DateStyle {
     /// "25.07.2026".
     Numeric,
@@ -543,9 +596,35 @@ impl fmt::Display for Date {
     }
 }
 
-/// `first` to `last` written out as a range: "20 Temmuz – 31 Ağustos 2026"
-/// within one year, both dates in full across years, and a single date
-/// when the two are the same day.
+/// How [`format_range_with`] writes two dates in the same month. Ranges
+/// across months and years are written the same way in every style.
+///
+/// More styles may come in a minor release, so a `match` on this type needs
+/// a wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum RangeStyle {
+    /// The month and the year the dates share are written once: "19–25
+    /// Ekim 2026". The common way to write a range, and what
+    /// [`format_range`] does.
+    #[default]
+    Compact,
+    /// Each date keeps its month and only the year is written once: "19
+    /// Ekim – 25 Ekim 2026". For ranges listed one under another that should
+    /// keep one shape whether or not they cross a month, such as the
+    /// headings of weeks.
+    RepeatMonth,
+}
+
+/// `first` to `last` written out as a range, with what the two dates share
+/// written once: "19–25 Ekim 2026" within one month, "20 Temmuz – 31
+/// Ağustos 2026" within one year, both dates in full across years, and a
+/// single date when the two are the same day. [`format_range_with`] keeps
+/// the month on both dates of a range within one month.
+///
+/// The dates are written in the order given; a caller that may hold them
+/// reversed orders them first (`Date` is `Ord`).
 ///
 /// ```
 /// use abece::date::{Date, format_range};
@@ -553,16 +632,53 @@ impl fmt::Display for Date {
 /// let range = |a: (i32, u8, u8), b: (i32, u8, u8)| {
 ///     format_range(Date::new(a.0, a.1, a.2).unwrap(), Date::new(b.0, b.1, b.2).unwrap())
 /// };
+/// assert_eq!(range((2026, 10, 19), (2026, 10, 25)), "19–25 Ekim 2026");
 /// assert_eq!(range((2026, 7, 20), (2026, 8, 31)), "20 Temmuz – 31 Ağustos 2026");
 /// assert_eq!(range((2026, 12, 31), (2027, 1, 4)), "31 Aralık 2026 – 4 Ocak 2027");
 /// assert_eq!(range((2026, 7, 20), (2026, 7, 20)), "20 Temmuz 2026");
 /// ```
 #[must_use]
 pub fn format_range(first: Date, last: Date) -> String {
+    format_range_with(first, last, RangeStyle::Compact)
+}
+
+/// `first` to `last` written out as a range in `style`, which decides how
+/// two dates in the same month are written; everything else is as
+/// [`format_range`] writes it.
+///
+/// ```
+/// use abece::date::{Date, RangeStyle, format_range_with};
+///
+/// let first = Date::new(2026, 10, 19).unwrap();
+/// let last = Date::new(2026, 10, 25).unwrap();
+/// assert_eq!(format_range_with(first, last, RangeStyle::Compact), "19–25 Ekim 2026");
+/// assert_eq!(format_range_with(first, last, RangeStyle::RepeatMonth), "19 Ekim – 25 Ekim 2026");
+/// ```
+#[must_use]
+pub fn format_range_with(first: Date, last: Date, style: RangeStyle) -> String {
     if first == last {
         return first.format(DateStyle::Long);
     }
-    if first.year == last.year {
+    if first.year != last.year {
+        return alloc::format!(
+            "{} – {}",
+            first.format(DateStyle::Long),
+            last.format(DateStyle::Long)
+        );
+    }
+    let month_once = match style {
+        RangeStyle::Compact => first.month == last.month,
+        RangeStyle::RepeatMonth => false,
+    };
+    if month_once {
+        alloc::format!(
+            "{}–{} {} {}",
+            first.day,
+            last.day,
+            last.month.name(),
+            last.year
+        )
+    } else {
         alloc::format!(
             "{} {} – {} {} {}",
             first.day,
@@ -570,12 +686,6 @@ pub fn format_range(first: Date, last: Date) -> String {
             last.day,
             last.month.name(),
             last.year
-        )
-    } else {
-        alloc::format!(
-            "{} – {}",
-            first.format(DateStyle::Long),
-            last.format(DateStyle::Long)
         )
     }
 }
@@ -660,6 +770,69 @@ mod tests {
             format_range(date(2026, 12, 31), date(2027, 1, 4)),
             "31 Aralık 2026 – 4 Ocak 2027"
         );
+    }
+
+    #[test]
+    fn a_range_within_one_month_in_both_styles() {
+        let (first, last) = (date(2026, 10, 19), date(2026, 10, 25));
+        assert_eq!(format_range(first, last), "19–25 Ekim 2026");
+        assert_eq!(
+            format_range_with(first, last, RangeStyle::Compact),
+            "19–25 Ekim 2026"
+        );
+        assert_eq!(
+            format_range_with(first, last, RangeStyle::RepeatMonth),
+            "19 Ekim – 25 Ekim 2026"
+        );
+        // Across months and years, and on one day, the styles agree.
+        for (first, last) in [
+            (date(2026, 7, 20), date(2026, 8, 31)),
+            (date(2026, 12, 28), date(2027, 1, 3)),
+            (date(2026, 7, 20), date(2026, 7, 20)),
+        ] {
+            assert_eq!(
+                format_range_with(first, last, RangeStyle::Compact),
+                format_range_with(first, last, RangeStyle::RepeatMonth)
+            );
+        }
+        assert_eq!(RangeStyle::default(), RangeStyle::Compact);
+    }
+
+    #[test]
+    fn months_are_read_by_their_names() {
+        for month in Month::ALL {
+            for name in [month.name(), month.short_name()] {
+                assert_eq!(Month::from_name(name), Some(month), "{name}");
+                assert_eq!(
+                    Month::from_name(&crate::uppercase(name)),
+                    Some(month),
+                    "{name}"
+                );
+                assert_eq!(
+                    Month::from_name(&crate::lowercase(name)),
+                    Some(month),
+                    "{name}"
+                );
+                assert_eq!(
+                    Month::from_name(&crate::ascii_fold(name)),
+                    Some(month),
+                    "{name}"
+                );
+            }
+        }
+        // The table is the ASCII fold of the names.
+        for (month, (full, short)) in Month::ALL.into_iter().zip(ASCII_NAMES) {
+            assert_eq!(search_fold_with(month.name(), &FoldOptions::ASCII), full);
+            assert_eq!(
+                search_fold_with(month.short_name(), &FoldOptions::ASCII),
+                short
+            );
+        }
+        assert_eq!(Month::from_name(" Ağustos\n"), Some(Month::August));
+        assert_eq!(Month::from_name("S\u{327}ubat"), Some(Month::February));
+        for other in ["", "Te", "Temmuzu", "July", "13", "Tem."] {
+            assert_eq!(Month::from_name(other), None, "{other}");
+        }
     }
 
     #[test]

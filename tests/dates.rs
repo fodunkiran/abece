@@ -10,7 +10,7 @@
     clippy::panic
 )]
 
-use abece::date::{Date, DateStyle, Month, Weekday, format_range};
+use abece::date::{Date, DateStyle, Month, RangeStyle, Weekday, format_range, format_range_with};
 
 fn date(year: i32, month: u8, day: u8) -> Date {
     Date::new(year, month, day).unwrap()
@@ -34,6 +34,18 @@ fn long_dates_with_the_weekday_and_ranges() {
     assert_eq!(
         format_range(date(2026, 7, 20), date(2026, 7, 20)),
         "20 Temmuz 2026"
+    );
+    assert_eq!(
+        format_range(date(2026, 10, 19), date(2026, 10, 25)),
+        "19–25 Ekim 2026"
+    );
+    assert_eq!(
+        format_range_with(
+            date(2026, 10, 19),
+            date(2026, 10, 25),
+            RangeStyle::RepeatMonth
+        ),
+        "19 Ekim – 25 Ekim 2026"
     );
 }
 
